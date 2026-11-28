@@ -6,8 +6,6 @@
 
 <br>
 
-ani3ds is a port of <a href="https://github.com/pystardust/ani-cli">ani-cli</a> to the New 3DS, and this disclaimer follows ani-cli's.
-
 The core aim of this project is to co-relate automation and efficiency to extract what is provided to a user on the internet. All content available through the project is hosted by external non-affiliated sources.
 
 <br>
