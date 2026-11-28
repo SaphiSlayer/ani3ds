@@ -72,6 +72,9 @@ make linux-test # host build of the scraper test (build/t)
 - [FourthTube](https://github.com/erievs/FourthTube) for the MVD setup and RSF
 - [Video player for 3DS](https://github.com/Core-2-Extreme/Video_player_for_3DS) (Core-2-Extreme) for the MVD output handling that makes H.264 with B-frames play smoothly, and the GPU display (full-size decode, scaled by the GPU)
 
+## Disclaimer
+Content comes from external sites that ani3ds is not affiliated with; use it at your own risk and according to your local laws. See the full [Disclaimer](./disclaimer.md) (same as ani-cli's).
+
 ## License
 ani3ds is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE).
 
