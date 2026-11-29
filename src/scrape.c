@@ -1,20 +1,21 @@
 /*
  * miruro scraping, mirroring ani-cli 5.2.0 (miruro_search / miruro_episodes / miruro_media):
  *   search   GET /search?q=Q           -> page data items:[{id, external_ids:{anilist,mal}, title:{english,romaji}, ..}]
- *   episodes GET /watch/<id>/x?ep=1    -> episodes:[{number, title}, ..]
+ *   episodes GET /watch/<id>/x?ep=1    -> episodes:[{number, title, image, description, ..}, ..], media:{details}
  *   media    GET /watch/<id>/x?ep=N    -> tracks:[{track:"ssub"|"sub"|"dub", providers:[{provider, subtitles:[..],
  *                                          servers:[{server, headers:{Origin,Referer}, streams:[{url, format}]}]}]}]
- * The data is SvelteKit's JavaScript (devalue) output, read with js.c.
+ *   home     GET /                     -> hero:[..], sub:[..], dub:[..] (latest episodes), airing:[..], upcoming:[..]
+ * The data is SvelteKit's JavaScript (devalue) output, read with js.c. Text stays UTF-8.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <time.h>
 #include "scrape.h"
 #include "net.h"
 #include "js.h"
-#include "subs.h"
 
 /* ------------------------------------------------------------ small helpers */
 
@@ -24,6 +25,75 @@ static void set_err(char *err, size_t n, const char *fmt, const char *a)
 }
 
 static void cpy(char *dst, size_t cap, const char *src) { snprintf(dst, cap, "%s", src ? src : ""); }
+
+/* like cpy, but never cuts a UTF-8 sequence in half */
+static void cpy8(char *dst, size_t cap, const char *src)
+{
+    if (!cap) return;
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+/* synopsis to plain text: tags dropped (<br> counts as a line break), entities decoded,
+ * runs of line breaks become one; cut at a character boundary with "..." when it does not fit */
+static void clean_desc(char *dst, size_t cap, const char *src)
+{
+    static const struct { const char *e, *r; } ent[] = {
+        { "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&#039;", "'" }, { "&#39;", "'" },
+        { "&apos;", "'" }, { "&nbsp;", " " }, { "&mdash;", "\xe2\x80\x94" }, { "&ndash;", "\xe2\x80\x93" },
+        { "&hellip;", "\xe2\x80\xa6" },
+    };
+    size_t n = 0;
+    int nl = 0;
+    const char *p = src ? src : "";
+    if (cap < 16) { if (cap) dst[0] = 0; return; }
+    while (*p == ' ' || *p == '\n' || *p == '\r') p++;
+    for (; *p && n + 12 < cap;) {
+        if (*p == '<') {
+            const char *e = strchr(p, '>');
+            if (!e) break;
+            if (!strncasecmp(p, "<br", 3)) nl++;
+            p = e + 1;
+            continue;
+        }
+        if (*p == '\r') { p++; continue; }
+        if (*p == '\n') { nl++; p++; continue; }
+        if (nl && n) dst[n++] = '\n';
+        nl = 0;
+        if (*p == '&') {
+            size_t k;
+            for (k = 0; k < sizeof ent / sizeof *ent; k++) {
+                size_t L = strlen(ent[k].e);
+                if (!strncmp(p, ent[k].e, L)) { size_t R = strlen(ent[k].r); memcpy(dst + n, ent[k].r, R); n += R; p += L; break; }
+            }
+            if (k < sizeof ent / sizeof *ent) continue;
+        }
+        dst[n++] = *p++;
+    }
+    if (*p) {   /* did not fit */
+        size_t k = n;   /* drop a character cut in half */
+        while (k > 0 && ((unsigned char)dst[k - 1] & 0xC0) == 0x80) k--;
+        if (k > 0) {
+            unsigned char c = dst[k - 1];
+            size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            if (k - 1 + len > n) n = k - 1;
+        } else n = 0;
+        size_t sp = n;  /* end after a whole word if one ends in the last 30 bytes */
+        while (sp > 0 && n - sp < 30 && dst[sp - 1] != ' ' && dst[sp - 1] != '\n') sp--;
+        if (sp > 0 && n - sp < 30) n = sp;
+        while (n > 0 && (dst[n - 1] == ' ' || dst[n - 1] == '\n')) n--;
+        memcpy(dst + n, "\xe2\x80\xa6", 3);
+        n += 3;
+    }
+    while (n > 0 && (dst[n - 1] == ' ' || dst[n - 1] == '\n')) n--;
+    dst[n] = 0;
+}
 
 static void url_encode_query(const char *q, char *out, size_t cap)
 {
@@ -69,61 +139,212 @@ static jdoc *get_data(const char *url, char *err, size_t errlen)
     return d;
 }
 
-/* ------------------------------------------------------------ search */
-
-static int is_items(const jval *v) { return js_type(v) == J_ARR && js_get(js_at(v, 0), "external_ids"); }
+/* ------------------------------------------------------------ show entries */
 
 static const char *nice_format(const char *f)
 {
     static const struct { const char *in, *out; } m[] = {
-        { "TV_SHORT", "Short" }, { "MOVIE", "Movie" }, { "SPECIAL", "Spec" }, { "MUSIC", "Music" },
+        { "TV_SHORT", "Short" }, { "MOVIE", "Movie" }, { "SPECIAL", "Special" }, { "MUSIC", "Music" },
     };
     if (!f) return "";
     for (size_t i = 0; i < sizeof m / sizeof *m; i++) if (!strcmp(f, m[i].in)) return m[i].out;
     return f;
 }
 
-int ani_search(const char *query, anime_t **out, char *err, size_t errlen)
+static const char *nice_status(const char *s)
 {
-    char q[512], url[700];
-    url_encode_query(query, q, sizeof q);
-    snprintf(url, sizeof url, ANI_BASE "/search?q=%s", q);
-    *out = NULL;
-    jdoc *d = get_data(url, err, errlen);
-    if (!d) return -1;
-    const jval *items = js_find(d, "items", is_items);
-    int cap = js_len(items) + 1, n = 0;
-    anime_t *v = calloc(cap, sizeof *v);
-    for (const jslot *s = js_first(items); s; s = js_next(s)) {
-        const jval *it = js_val(s);
-        const char *id = js_str(js_get(it, "id"));
-        if (!id || !id[0]) continue;
-        anime_t *a = &v[n];
-        memset(a, 0, sizeof *a);
-        cpy(a->id, sizeof a->id, id);
-        const jval *ext = js_get(it, "external_ids");
-        cpy(a->al, sizeof a->al, js_raw(js_at(js_get(ext, "anilist"), 0)));
-        const jval *t = js_get(it, "title");
-        const char *title = js_str(js_get(t, "english"));
-        if (!title || !title[0]) title = js_str(js_get(t, "romaji"));
-        if (!title || !title[0]) title = id;
-        cpy(a->title, sizeof a->title, title);
-        text_437(a->title);
-        cpy(a->type, sizeof a->type, nice_format(js_str(js_get(it, "format"))));
-        const jval *ec = js_get(it, "episode_counts");
-        a->sub = (int)js_num(js_get(ec, "sub"), 0);
-        a->dub = (int)js_num(js_get(ec, "dub"), 0);
-        n++;
+    static const struct { const char *in, *out; } m[] = {
+        { "RELEASING", "Airing" }, { "FINISHED", "Finished" }, { "NOT_YET_RELEASED", "Upcoming" },
+        { "CANCELLED", "Cancelled" }, { "HIATUS", "Hiatus" },
+    };
+    if (!s) return "";
+    for (size_t i = 0; i < sizeof m / sizeof *m; i++) if (!strcmp(s, m[i].in)) return m[i].out;
+    return s;
+}
+
+/* the first of two member names that is there and not null (the site mixes snake_case and camelCase) */
+static const jval *get2(const jval *o, const char *a, const char *b)
+{
+    const jval *v = js_get(o, a);
+    if (v && js_type(v) != J_NULL) return v;
+    return b ? js_get(o, b) : NULL;
+}
+static const char *str2(const jval *o, const char *a, const char *b) { return js_str(get2(o, a, b)); }
+static int num2(const jval *o, const char *a, const char *b) { return (int)js_num(get2(o, a, b), 0); }
+
+/* "2026-12-05T14:00:00.000Z" or a unix time -> "2026-12-05" */
+static void day_of(const jval *v, char *out, size_t cap)
+{
+    out[0] = 0;
+    const char *s = js_str(v);
+    if (s) { snprintf(out, cap, "%.10s", s); return; }
+    double t = js_num(v, 0);
+    if (t > 0) {
+        time_t tt = (time_t)t;
+        struct tm *tm = gmtime(&tt);
+        if (tm) strftime(out, cap, "%Y-%m-%d", tm);
     }
-    js_free(d);
-    if (!n) { free(v); set_err(err, errlen, "no results%s", ""); return 0; }
+}
+
+/* one show from any of the site's lists (search, home sections, a watch page's media) */
+static int fill_anime(const jval *it, anime_t *a)
+{
+    const char *id = js_str(js_get(it, "animeId"));   /* latest-episode lists */
+    if (!id) id = js_str(js_get(it, "id"));
+    if (!id || !id[0]) return 0;
+    memset(a, 0, sizeof *a);
+    cpy(a->id, sizeof a->id, id);
+    const jval *ext = get2(it, "external_ids", "externalIds");
+    cpy(a->al, sizeof a->al, js_raw(js_at(js_get(ext, "anilist"), 0)));
+    const jval *t = js_get(it, "title");
+    const char *title = js_str(js_get(t, "english"));
+    if (!title || !title[0]) title = js_str(js_get(t, "romaji"));
+    if (!title || !title[0]) title = js_str(t);
+    if (!title || !title[0]) title = id;
+    cpy8(a->title, sizeof a->title, title);
+    cpy(a->type, sizeof a->type, nice_format(js_str(js_get(it, "format"))));
+    const jval *ec = get2(it, "episode_counts", "episodeCounts");
+    a->sub = (int)js_num(js_get(ec, "sub"), 0);
+    a->dub = (int)js_num(js_get(ec, "dub"), 0);
+
+    const jval *ci = js_get(it, "coverImage");
+    const char *cv = str2(it, "cover_url", "coverUrl");
+    if (!cv) cv = js_str(js_get(ci, "large"));
+    if (!cv) cv = js_str(js_get(ci, "extraLarge"));
+    cpy(a->cover, sizeof a->cover, cv);
+    const char *col = str2(it, "cover_color", "coverColor");
+    if (!col) col = js_str(js_get(ci, "color"));
+    if (col && col[0] == '#' && strlen(col) == 7) a->color = 0xFF000000u | (unsigned)strtoul(col + 1, NULL, 16);
+    const char *bd = str2(it, "background_url", "backdropUrl");
+    if (!bd) bd = js_str(js_get(it, "backgroundImage"));
+    cpy(a->backdrop, sizeof a->backdrop, bd);
+    cpy(a->banner, sizeof a->banner, str2(it, "banner_url", "bannerImage"));
+
+    for (const jslot *s = js_first(js_get(it, "genres")); s; s = js_next(s)) {
+        const char *g = js_str(js_val(s));
+        size_t L = strlen(a->genres);
+        if (!g || L + strlen(g) + 3 >= sizeof a->genres) continue;
+        if (L) strcat(a->genres, ", ");
+        strcat(a->genres, g);
+    }
+    cpy(a->status, sizeof a->status, nice_status(js_str(js_get(it, "status"))));
+    int year = num2(it, "season_year", "seasonYear");
+    const char *se = js_str(js_get(it, "season"));
+    if (se && se[0] && year) {
+        char s2[12];
+        snprintf(s2, sizeof s2, "%s", se);
+        for (int i = 1; s2[i]; i++) s2[i] = tolower((unsigned char)s2[i]);
+        snprintf(a->season, sizeof a->season, "%s %d", s2, year);
+    } else if (year) snprintf(a->season, sizeof a->season, "%d", year);
+    a->score = num2(it, "average_score", "averageScore");
+    a->eps = num2(it, "episode_count", "episodeCount");
+    if (!a->eps && js_type(js_get(it, "episodes")) == J_NUM) a->eps = (int)js_num(js_get(it, "episodes"), 0);
+    a->dur = num2(it, "episode_duration_minutes", "durationMinutes");
+    if (!a->dur && js_type(js_get(it, "duration")) == J_NUM) a->dur = (int)js_num(js_get(it, "duration"), 0);
+    a->latest = (int)js_num(js_get(it, "episode"), 0);
+    const jval *na = get2(it, "next_airing", "nextAiring");
+    if (!na) na = js_get(it, "nextAiringEpisode");
+    if (na && js_type(na) == J_OBJ) {
+        a->next_ep = num2(na, "episode_number", "episode");
+        day_of(get2(na, "air_at", "airingAt"), a->next_at, sizeof a->next_at);
+    }
+    const jval *st = js_get(it, "studios");
+    if (js_type(st) == J_ARR) cpy8(a->studio, sizeof a->studio, js_str(js_at(st, 0)));
+    else {   /* {edges:[{isMain, node:{name}}]}: the main studio, else the first */
+        const jval *edges = js_get(st, "edges");
+        for (const jslot *s = js_first(edges); s; s = js_next(s)) {
+            const jval *e = js_val(s);
+            if (!a->studio[0] || js_true(js_get(e, "isMain"))) cpy8(a->studio, sizeof a->studio, js_str(js_get(js_get(e, "node"), "name")));
+            if (js_true(js_get(e, "isMain"))) break;
+        }
+    }
+    clean_desc(a->desc, sizeof a->desc, js_str(js_get(it, "description")));
+    return 1;
+}
+
+static int read_list(const jval *arr, anime_t **out, int max)
+{
+    int cap = js_len(arr);
+    if (cap > max) cap = max;
+    *out = NULL;
+    if (cap <= 0) return 0;
+    anime_t *v = calloc(cap, sizeof *v);
+    if (!v) return 0;
+    int n = 0;
+    for (const jslot *s = js_first(arr); s && n < cap; s = js_next(s))
+        if (fill_anime(js_val(s), &v[n])) n++;
+    if (!n) { free(v); return 0; }
     *out = v;
     return n;
 }
 
-/* ------------------------------------------------------------ episodes */
+/* ------------------------------------------------------------ search */
+
+static int is_items(const jval *v) { return js_type(v) == J_ARR && js_get(js_at(v, 0), "external_ids"); }
+
+static int is_strv(const jval *v) { return js_type(v) == J_STR; }
+
+int ani_search_page(const char *query, const char *cursor, anime_t **out, char *next, size_t ncap, char *err, size_t errlen)
+{
+    char q[512], c[768], url[1400];
+    url_encode_query(query, q, sizeof q);
+    if (cursor && *cursor) {
+        url_encode_query(cursor, c, sizeof c);
+        snprintf(url, sizeof url, ANI_BASE "/search?q=%s&cursor=%s", q, c);
+    } else snprintf(url, sizeof url, ANI_BASE "/search?q=%s", q);
+    *out = NULL;
+    if (next && ncap) next[0] = 0;
+    jdoc *d = get_data(url, err, errlen);
+    if (!d) return -1;
+    int n = read_list(js_find(d, "items", is_items), out, 200);
+    if (next && ncap && n > 0 && js_true(js_find(d, "hasMore", NULL))) {
+        const char *nc = js_str(js_find(d, "nextCursor", is_strv));
+        if (nc && strlen(nc) < ncap) snprintf(next, ncap, "%s", nc);
+    }
+    js_free(d);
+    if (!n) { set_err(err, errlen, "no results%s", ""); return 0; }
+    return n;
+}
+
+int ani_search(const char *query, anime_t **out, char *err, size_t errlen)
+{
+    return ani_search_page(query, NULL, out, NULL, 0, err, errlen);
+}
+
+/* ------------------------------------------------------------ home page */
+
+static int is_spot(const jval *v) { return js_type(v) == J_ARR && js_get(js_at(v, 0), "coverUrl") && js_get(js_at(v, 0), "id"); }
+static int is_latest(const jval *v) { return js_type(v) == J_ARR && js_get(js_at(v, 0), "animeId"); }
+static int is_list(const jval *v) { return js_type(v) == J_ARR && js_get(js_at(v, 0), "cover_url"); }
+
+int ani_home(home_t *h, char *err, size_t errlen)
+{
+    static const struct { const char *key; int (*ok)(const jval *); } sec[HOME_N] = {
+        { "hero", is_spot }, { "sub", is_latest }, { "dub", is_latest }, { "airing", is_list }, { "upcoming", is_list },
+    };
+    memset(h, 0, sizeof *h);
+    jdoc *d = get_data(ANI_BASE "/", err, errlen);
+    if (!d) return -1;
+    int any = 0;
+    for (int i = 0; i < HOME_N; i++) {
+        h->n[i] = read_list(js_find(d, sec[i].key, sec[i].ok), &h->v[i], 120);   /* everything the page has (~50 new episodes each) */
+        any += h->n[i];
+    }
+    js_free(d);
+    if (!any) { set_err(err, errlen, "site changed (no home sections)%s", ""); return -1; }
+    return 0;
+}
+
+void ani_home_free(home_t *h)
+{
+    for (int i = 0; i < HOME_N; i++) free(h->v[i]);
+    memset(h, 0, sizeof *h);
+}
+
+/* ------------------------------------------------------------ episodes + details */
 
 static int is_episodes(const jval *v) { return js_type(v) == J_ARR && js_get(js_at(v, 0), "number"); }
+static int is_media(const jval *v) { return js_type(v) == J_OBJ && js_get(v, "title") && (js_get(v, "coverImage") || js_get(v, "episodeCounts")); }
 
 static int cmp_ep(const void *a, const void *b)
 {
@@ -131,24 +352,54 @@ static int cmp_ep(const void *a, const void *b)
     return d < 0 ? -1 : d > 0;
 }
 
-int ani_episodes(const char *id, episode_t **out, char *err, size_t errlen)
+#define EP_DESC_MAX 400
+
+int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t errlen)
 {
     *out = NULL;
     char url[300];
     snprintf(url, sizeof url, ANI_BASE "/watch/%s/x?ep=1", id);
     jdoc *d = get_data(url, err, errlen);
     if (!d) return -1;
+    const jval *m = info ? js_find(d, "media", is_media) : NULL;
+    anime_t t;
+    if (m && fill_anime(m, &t)) {   /* what the page has overrides, the rest (AniList id, list fields) stays */
+#define MS(f) if (t.f[0]) memcpy(info->f, t.f, sizeof t.f)
+#define MI(f) if (t.f) info->f = t.f
+        MS(title); MS(type); MS(cover); MS(backdrop); MS(banner); MS(genres); MS(status); MS(season); MS(studio);
+        MS(next_at); MS(desc);
+        MI(sub); MI(dub); MI(score); MI(eps); MI(dur); MI(next_ep); MI(color);
+#undef MS
+#undef MI
+    }
     const jval *eps = js_find(d, "episodes", is_episodes);
-    int cap = js_len(eps) + 1, n = 0;
-    episode_t *v = calloc(cap, sizeof *v);
+    int cap = js_len(eps), n = 0;
+    size_t pool = 0;
+    for (const jslot *s = js_first(eps); s; s = js_next(s)) {
+        const char *ds = js_str(js_get(js_val(s), "description"));
+        size_t L = ds ? strlen(ds) : 0;
+        pool += (L < EP_DESC_MAX ? L : EP_DESC_MAX) + 16;
+    }
+    episode_t *v = malloc((cap + 1) * sizeof *v + pool + 1);
+    if (!v) { js_free(d); set_err(err, errlen, "out of memory%s", ""); return -1; }
+    char *pp = (char *)(v + cap + 1);
     for (const jslot *s = js_first(eps); s; s = js_next(s)) {
         const jval *e = js_val(s);
         const char *num = js_raw(js_get(e, "number"));
         if (!num || !num[0] || js_num(js_get(e, "number"), -1) < 0) continue;
-        cpy(v[n].num, sizeof v[n].num, num);
-        cpy(v[n].title, sizeof v[n].title, js_str(js_get(e, "title")));
-        text_437(v[n].title);
-        n++;
+        episode_t *x = &v[n++];
+        memset(x, 0, sizeof *x);
+        cpy(x->num, sizeof x->num, num);
+        cpy8(x->title, sizeof x->title, js_str(js_get(e, "title")));
+        cpy(x->img, sizeof x->img, js_str(js_get(e, "image")));
+        day_of(js_get(e, "airDate"), x->air, sizeof x->air);
+        x->dur = (int)js_num(js_get(e, "duration"), 0);
+        x->filler = js_true(js_get(e, "filler"));
+        const char *ds = js_str(js_get(e, "description"));
+        size_t L = ds ? strlen(ds) : 0;
+        clean_desc(pp, (L < EP_DESC_MAX ? L : EP_DESC_MAX) + 16, ds);
+        x->desc = pp;
+        pp += strlen(pp) + 1;
     }
     js_free(d);
     /* like ani-cli's sort -nu */
@@ -160,6 +411,11 @@ int ani_episodes(const char *id, episode_t **out, char *err, size_t errlen)
     if (!n) { free(v); set_err(err, errlen, "no episodes found%s", ""); return 0; }
     *out = v;
     return n;
+}
+
+int ani_episodes(const char *id, episode_t **out, char *err, size_t errlen)
+{
+    return ani_show(id, NULL, out, err, errlen);
 }
 
 /* ------------------------------------------------------------ media */

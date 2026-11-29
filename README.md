@@ -4,6 +4,20 @@ ani-cli for the **New 3DS**: search anime, pick an episode and stream it, with s
 
 Uses the same source as ani-cli 5.2 (miruro).
 
+Since 0.3 it has a graphical interface that works like visiting miruro.cx: the site's home page sections, search, and a page per anime with its episodes, with covers and backdrops on both screens. The classic text interface is still there (Settings → Interface).
+
+## Graphical interface
+- **Home** like the site's: Continue watching (your history), Spotlight, New episodes (sub and dub), Airing now, Upcoming, as rows of covers
+- **Top screen** shows the focused show: backdrop, cover, title, type, season, episodes, studio, score, status, sub/dub counts, genres and synopsis (the site's lists only carry all of that for Spotlight; for the others the show's page is fetched in the background once you stay on an entry for a moment, which also makes opening it instant)
+- 800 px mode (Settings: Top screen) applies to the interface too: twice the detail across, the same layout
+- **Search** with the system keyboard, results as a cover grid; like on the site, more results load as you scroll down (24 per page)
+- **Anime page**: header with details, synopsis or the selected episode (still picture, title, length, air date, filler, description), episode grid (last watched marked, fillers in orange, ranges of 100 for long shows), sub/dub switch, play button
+- After an episode you are back on its page with the next one selected
+- **History** tab (remove entries) and **Settings** tab (everything from the classic touch settings, plus cover pictures on/off and the interface)
+- Touch: tap to select, tap again to open, drag to scroll; or buttons only
+- Lightweight: pages load in the background while the screens stay usable; pictures are fetched in the size they are shown (AniList's small covers, about 10 KB each) and decoded on the New 3DS's extra core; before a video plays all of it is freed, so the player has the same video memory as before
+- Covers for history entries from older versions are looked up once in the background
+
 ## Features
 - Search, episode lists, watch history ("continue")
 - Sub / dub, subtitles (VTT/SRT/ASS) drawn on the video, size adjustable from 75 to 200 % (smoothed when enlarged)
@@ -16,17 +30,21 @@ Uses the same source as ani-cli 5.2 (miruro).
 - Checks the servers of an episode and plays one that has a stream up to the chosen maximum; if it fails, the next one (continuing at the same spot)
 - Closing the lid pauses playback (buttons are ignored while it is closed); press A to continue after opening. If the console sleeps, playback reopens at the same spot after waking up
 - Uses the free RAM as buffer (about 65 MB: minutes of read-ahead, and jumps back or forward inside it play without downloading again)
-- Settings by touch on the bottom screen: sub/dub, subtitles, max quality, top screen 400 or 800 px wide, bottom screen off, subtitle size reset
+- Settings by touch on the bottom screen: sub/dub, subtitles, max quality, top screen 400 or 800 px wide (default 800), subtitle size reset
 - 800 px mode: the New 3DS wide mode, twice the pixels across
 - Episode menu after playback: next, replay, previous, choose episode
 - Bottom screen: playback status and a frame counter (frames drawn / new pictures / decoded per second)
 
 ## Controls
-**Home:** A continue, X search, Y remove from history; settings: tap them on the bottom screen
+**Graphical interface:** D-pad / Circle Pad move, A open, B back, L / R switch tabs, X search, Y refresh (Home) / remove (History), START exit; touch works everywhere
 
-**Playback:** A pause, B stop, Left/Right 10 s, L/R 1 min (presses add up and jump together 1 s after the last one), START go to a minute (number keyboard), Y subtitles, D-pad up/down subtitle size, X next episode; tap subtitles / screen width (reopens at the same spot) / bottom screen
+**Anime page:** A play the selected episode, Y synopsis / episode, L / R previous / next 100 episodes, tap SUB / DUB to switch
 
-**Everywhere:** SELECT turns the bottom screen off and on
+**Classic interface (home):** A continue, X search, Y remove from history; settings: tap them on the bottom screen
+
+**Playback:** A pause, B stop, Left/Right 10 s, L/R 1 min (presses add up and jump together 1 s after the last one), START go to a minute (number keyboard), Y subtitles, D-pad up/down subtitle size, X next episode, ZL/ZR volume (25 % steps up to 400 % for quiet videos, remembered), SELECT bottom screen off / on (back on when you return to the menus); tap subtitles / screen width (reopens at the same spot)
+
+**Everywhere else:** SELECT switches between the graphical and the classic interface
 
 ## Requirements
 - New 3DS / New 2DS XL (the MVD hardware decoder does not exist on the old models)
@@ -46,22 +64,22 @@ Or download `ani3ds.cia` from [Releases](https://github.com/affemitwaffe091/ani3
 - The app refuses streams larger than 1920x720
 
 ## Files on the SD card (`sdmc:/3ds/ani3ds/`)
-- `history.txt` (keyed on AniList ids like ani-cli; entries from 0.1.x are converted when you open them), `config.txt` (mode, subtitles, `maxq=`, `wide=`, `subsize=`), `log.txt`
+- `history.txt` (keyed on AniList ids like ani-cli; entries from 0.1.x are converted when you open them), `covers.txt` (the history's cover pictures, kept apart so `history.txt` keeps its format), `config.txt` (mode, subtitles, `maxq=`, `wide=`, `subsize=`, `ui=gui|text`, `pics=`, `vol=`), `log.txt`
 - `debug` (empty file): verbose player log (decode times, A/V sync, network) for testing
 - `nol2` (empty file): run with the New 3DS L2 cache off
 
 ## Building
-Needs devkitARM + libctru, citro2d/citro3d, the 3DS portlibs (curl, mbedtls, zlib), makerom (Project_CTR), bannertool and a CA bundle; the paths are set at the top of the `Makefile`.
+Needs devkitARM + libctru, citro2d/citro3d, the 3DS portlibs (curl, mbedtls, zlib, libjpeg-turbo, libpng), makerom (Project_CTR), bannertool and a CA bundle; the paths are set at the top of the `Makefile`.
 
 ffmpeg 5.1 for the 3DS: copy `deps/ffmpeg/pbnet.c` into `libavformat/` of the ffmpeg source and run `deps/build-ffmpeg.sh` (adjust its paths). It adds a curl-backed http/https protocol (`pbnet`).
 
 ```
 make            # build/ani3ds.cia and build/ani3ds.3dsx
-make linux-test # host build of the scraper test (build/t)
+make linux-test # host builds of the scraper tests (build/t, build/th: home page and show details, build/ts: search pages)
 ```
 
 ## Layout
-- `src/` app (UI, scraper, network, subtitles, overlay); `js.c` reads the data miruro's pages embed
+- `src/` app: `main3ds.c` (settings, history, playback, classic interface), `gui.c` (graphical interface), `gx.c` (drawing, system font), `img.c` (picture downloads and decoding), scraper, network, subtitles, overlay; `js.c` reads the data miruro's pages embed
 - `vp/` video player (ffmpeg demux, MVD video, GPU display with citro2d, NDSP audio, A/V sync)
 - `3ds/` RSF, icon, banner
 - `test/` test and measurement scripts (fingerprint comparison against a PC decode)
@@ -82,7 +100,9 @@ It builds on GPL-3.0 projects (ani-cli, FourthTube, Video player for 3DS), so ch
 
 The CIA includes these libraries under their own licenses:
 - [FFmpeg](https://ffmpeg.org) 5.1 (LGPL 2.1 or later), built without GPL-only parts; `deps/` has the build script and the added `pbnet` protocol
-- [libctru](https://github.com/devkitPro/libctru) (zlib License)
+- [libctru](https://github.com/devkitPro/libctru), [citro3d](https://github.com/devkitPro/citro3d), [citro2d](https://github.com/devkitPro/citro2d) (zlib License)
+- [libjpeg-turbo](https://libjpeg-turbo.org) (IJG License, BSD-3-Clause, zlib License)
+- [libpng](http://www.libpng.org/pub/png/libpng.html) (PNG Reference Library License v2)
 - [curl](https://curl.se) (curl License)
 - [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache 2.0)
 - [zlib](https://zlib.net) (zlib License)

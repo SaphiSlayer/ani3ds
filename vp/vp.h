@@ -10,7 +10,8 @@ extern volatile int vp_net_abort;
 extern char vp_referer[1024];
 extern char vp_origin[256];       /* sent as Origin with every request when set (miruro's stream hosts want it) */
 extern double vp_start_at;        /* start playback at this position (seconds) when > 0 */
-extern int vp_wide;               /* 800x240 top screen (twice the pixels across) */
+extern int vp_wide;
+extern int vp_gain;               /* audio volume in percent (100 = as decoded, up to 400) */               /* 800x240 top screen (twice the pixels across) */
 void vp_net_set_priority(s32 prio);
 char *vp_fetch_text(const char *url, long *status);
 void vp_log(const char *fmt, ...);

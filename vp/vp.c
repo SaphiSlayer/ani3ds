@@ -49,6 +49,7 @@ volatile int vp_quit_req;
 int vp_max_h = 480;   /* hls: largest variant height to prefer (smallest variant if none fits) */
 double vp_start_at;
 int vp_wide;
+int vp_gain = 100;
 
 void vp_log(const char *fmt, ...)
 {
@@ -419,7 +420,15 @@ static void audio_write(vp_ctx *c, const s16 *pcm, int frames)
         if (c->fill == 0) c->wb_pts[c->q_tail] = c->next_apts;
         int n = BUF_FRAMES - c->fill;
         if (n > frames) n = frames;
-        memcpy(c->wb[c->q_tail].data_pcm16 + c->fill * 2, pcm, n * 4);
+        s16 *dst = c->wb[c->q_tail].data_pcm16 + c->fill * 2;
+        memcpy(dst, pcm, n * 4);
+        if (vp_gain != 100) {   /* louder than decoded: scale and clip (quiet streams) */
+            int g = vp_gain * 1024 / 100;
+            for (int i = 0; i < n * 2; i++) {
+                int v = (dst[i] * g) >> 10;
+                dst[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+            }
+        }
         c->fill += n; pcm += n * 2; frames -= n;
         c->next_apts += (double)n / c->rate;
         if (c->fill == BUF_FRAMES) audio_submit(c);

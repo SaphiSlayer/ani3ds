@@ -16,9 +16,9 @@ CFLAGS    := -O2 -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEB
              -Wall -Wno-unused-parameter -Wno-format-truncation
 LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(OUT)/ani3ds.map \
              -L$(DEVKITPRO)/portlibs/3ds/lib -L$(DEVKITPRO)/libctru/lib
-LIBS      := -L$(FFMPEG)/lib -lavformat -lavcodec -lswresample -lavutil -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lcitro2d -lcitro3d -lctru -lm
+LIBS      := -L$(FFMPEG)/lib -lavformat -lavcodec -lswresample -lavutil -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lturbojpeg -lpng16 -lz -lcitro2d -lcitro3d -lctru -lm
 
-SRC       := src/main3ds.c src/net.c src/js.c src/scrape.c src/subs.c src/overlay.c vp/vp.c vp/vp_net.c
+SRC       := src/main3ds.c src/gui.c src/gx.c src/img.c src/net.c src/js.c src/scrape.c src/subs.c src/overlay.c vp/vp.c vp/vp_net.c
 OBJ       := $(patsubst %.c,$(OUT)/%.o,$(notdir $(SRC)))
 vpath %.c src vp
 
@@ -50,6 +50,8 @@ $(OUT)/ani3ds.cia: $(OUT)/ani3ds.elf $(OUT)/ani3ds.smdh $(OUT)/ani3ds.bnr $(OUT)
 linux-test:
 	@mkdir -p $(OUT)
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/t test/test_linux.c src/net.c src/js.c src/scrape.c src/subs.c -lcurl -lpthread
+	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/th test/test_home.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
+	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/ts test/test_search.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
 
 clean:
 	rm -rf $(OUT)

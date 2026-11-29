@@ -1,21 +1,44 @@
 #ifndef SCRAPE_H
 #define SCRAPE_H
-/* C port of ani-cli 5.2.0's miruro provider (search, episodes, media tracks) */
+/* C port of ani-cli 5.2.0's miruro provider (search, episodes, media tracks),
+ * plus the home page sections and show details for the graphical interface */
 #include <stddef.h>
 
 #define ANI_BASE "https://miruro.cx"
 
+/* all text is UTF-8 (the classic console UI converts to its charset when printing) */
 typedef struct {
     char id[96];         /* miruro show id (used in /watch/<id>/..) */
     char al[16];         /* AniList id: what history is keyed on (ids can change, AniList does not) */
-    char title[200];     /* english, else romaji; converted to the console charset */
+    char title[200];     /* english, else romaji */
     char type[16];       /* TV, Movie, OVA ... */
     int sub, dub;        /* released episode counts (0 = unknown/none) */
+    /* details (empty / 0 when the page did not have them) */
+    char cover[160];     /* AniList cover image */
+    char backdrop[160];  /* wide background picture (TMDB) */
+    char banner[160];    /* AniList banner (very wide) */
+    char genres[96];     /* "Action, Fantasy" */
+    char status[16];     /* Airing, Finished, Upcoming, ... */
+    char season[24];     /* "Fall 2023" or "2023" */
+    char studio[48];
+    char next_at[12];    /* next episode's air date (YYYY-MM-DD) */
+    int next_ep;         /* ... and its number */
+    int score;           /* AniList average score 0-100 */
+    int eps;             /* planned episode count */
+    int dur;             /* minutes per episode */
+    int latest;          /* "latest episodes" lists: the new episode's number */
+    unsigned color;      /* cover colour 0xFFRRGGBB (0 = none) */
+    char desc[768];      /* synopsis, plain text */
 } anime_t;
 
 typedef struct {
     char num[16];        /* episode number as listed ("1", "12.5") */
     char title[120];
+    char img[160];       /* still picture ("" = none) */
+    char air[12];        /* air date YYYY-MM-DD */
+    int dur;             /* seconds */
+    int filler;
+    const char *desc;    /* description: lives in the same allocation as the array (one free), never NULL */
 } episode_t;
 
 typedef struct {
@@ -30,9 +53,21 @@ typedef struct {
     int width;
 } source_t;
 
+/* the site's home page */
+enum { HOME_SPOT, HOME_SUB, HOME_DUB, HOME_AIRING, HOME_UPCOMING, HOME_N };
+typedef struct { anime_t *v[HOME_N]; int n[HOME_N]; } home_t;
+
 /* all return a count / index, or <0 on error with err filled */
 int ani_search(const char *query, anime_t **out, char *err, size_t errlen);
+/* one page of results (24 on the site); cursor NULL/"" for the first. next gets the cursor of
+ * the following page, "" when there are no more */
+int ani_search_page(const char *query, const char *cursor, anime_t **out, char *next, size_t ncap, char *err, size_t errlen);
 int ani_episodes(const char *id, episode_t **out, char *err, size_t errlen);
+/* episodes plus the show's details (info may be NULL; filled fields overwrite, the rest is kept) */
+int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t errlen);
+/* 0 ok: the sections of the home page (spotlight, latest sub / dub episodes, airing, upcoming) */
+int ani_home(home_t *h, char *err, size_t errlen);
+void ani_home_free(home_t *h);
 /* every server for one episode, in the order they should be tried */
 int ani_sources(const char *id, const char *ep, const char *mode /* "sub" | "dub" */, source_t **out, char *err, size_t errlen);
 /* check master playlists and return the source to play: in the first group (track + subs)

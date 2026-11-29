@@ -3,8 +3,9 @@
  * Same source and flow as ani-cli 5.2.0 (miruro -> provider servers -> HLS),
  * playback through the hardware H.264 decoder, soft subtitles on screen.
  *
- * Top screen: lists.  Bottom screen: help, status, log.
- * Files: sdmc:/3ds/ani3ds/{history.txt,config.txt,log.txt}
+ * Graphical interface: gui.c. This file: settings, history, playback glue and the classic
+ * text interface (top screen: lists, bottom screen: help, status, log).
+ * Files: sdmc:/3ds/ani3ds/{history.txt,covers.txt,config.txt,log.txt}
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -18,16 +19,15 @@
 #include "subs.h"
 #include "overlay.h"
 #include "vp.h"
+#include "app.h"
 
 /* libctru's default main stack is 32 KB; ffmpeg's stream probing decodes
  * H.264 on this thread and needs much more (crashed in ff_h264 at 0.1) */
 u32 __stacksize__ = 2 * 1024 * 1024;
 
-#define VERSION "0.2.2"
 #define DIR "sdmc:/3ds/ani3ds"
 #define SOC_SIZE 0x200000
 #define ROWS 24                 /* list rows on the top screen */
-#define HIST_MAX 40
 
 static PrintConsole top, bot;   /* bot: rows 0-17 of the bottom screen (help, log) */
 static PrintConsole setc;       /* rows 18-29: touch settings, playback status */
@@ -37,25 +37,26 @@ static FILE *g_logf;
 /* ------------------------------------------------------------ state */
 /* key: "al:<anilist>:<miruro id>" (ani-cli keys history on AniList, the miruro id is only a cache),
  * "mi:<miruro id>" for shows without AniList id; anything else is a 0.1.x hianime slug */
-typedef struct { char key[160]; char title[200]; char ep[16]; } hist_t;
-static hist_t g_hist[HIST_MAX];
-static int g_nhist;
+hist_t g_hist[HIST_MAX];
+int g_nhist;
 
-static char g_mode[8] = "sub";
-static int g_subs_on = 1;
-static int g_maxq = 480;        /* largest stream height to pick when smaller ones exist */
-static int g_wide;              /* 800 px top screen during playback */
-static int g_subsize = 100;     /* subtitle size in percent (D-pad up/down while playing) */
-static int g_bot_off;           /* bottom screen backlight off (SELECT) */
+char g_mode[8] = "sub";
+int g_subs_on = 1;
+int g_maxq = 480;        /* largest stream height to pick when smaller ones exist */
+int g_wide = 1;                 /* 800 px top screen (videos and the graphical interface) */
+int g_subsize = 100;     /* subtitle size in percent (D-pad up/down while playing) */
+int g_bot_off;                  /* bottom screen backlight off (SELECT) */
+int g_ui_text;                  /* classic text interface (config ui=text) */
+int g_pics = 1;                 /* cover pictures in the graphical interface */
 static const char *g_help = "";  /* help text of the current screen, to redraw it */
 
 static anime_t *g_res;          /* search results */
 static int g_nres;
 static char g_query[256];
 
-static anime_t g_show;          /* the show whose episodes are listed */
-static episode_t *g_eps;
-static int g_neps;
+anime_t g_show;                 /* the show whose episodes are listed */
+episode_t *g_eps;
+int g_neps;
 
 static subs_t g_subs;           /* current subtitle track */
 static char g_subs_url[1024];   /* ... and where it came from */
@@ -65,6 +66,24 @@ static int g_nsrc;
 /* ------------------------------------------------------------ output */
 static void present(void) { gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank(); }
 
+static LightLock g_loglock;
+
+/* log.txt only (any thread) */
+void app_log(const char *fmt, ...)
+{
+    char b[512];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof b, fmt, a);
+    va_end(a);
+    if (!g_logf) return;
+    LightLock_Lock(&g_loglock);
+    fputs(b, g_logf);
+    if (!b[0] || b[strlen(b) - 1] != '\n') fputc('\n', g_logf);
+    fflush(g_logf);
+    LightLock_Unlock(&g_loglock);
+}
+
 static void logf_(const char *fmt, ...)
 {
     char b[512];
@@ -72,7 +91,8 @@ static void logf_(const char *fmt, ...)
     va_start(a, fmt);
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
-    if (g_logf) { fputs(b, g_logf); fflush(g_logf); }
+    if (g_logf) { LightLock_Lock(&g_loglock); fputs(b, g_logf); fflush(g_logf); LightLock_Unlock(&g_loglock); }
+    if (g_gui) return;   /* the graphical interface owns the screens (no console framebuffer) */
     consoleSelect(&bot);
     printf("%.118s", b);
     consoleSelect(&top);
@@ -82,13 +102,14 @@ static void logf_(const char *fmt, ...)
 enum { S_MODE, S_SUBS, S_MAXQ, S_WIDE, S_SCREEN, S_SUBSIZE, S_COUNT };
 typedef struct { int id, row; } slot_t;   /* row: setc row of the setting's text */
 static int g_hit_row[S_COUNT] = { -9, -9, -9, -9, -9, -9 };   /* screen text row (0-29) where each setting was drawn */
-static const slot_t menu_slots[] = { { S_MODE, 1 }, { S_SUBS, 3 }, { S_MAXQ, 5 }, { S_WIDE, 7 }, { S_SCREEN, 9 }, { S_SUBSIZE, 11 } };
-static const slot_t play_slots[] = { { S_SUBS, 4 }, { S_WIDE, 6 }, { S_SCREEN, 8 }, { S_SUBSIZE, 10 } };
+/* no bottom screen slot: it goes off only while a video plays, with SELECT */
+static const slot_t menu_slots[] = { { S_MODE, 1 }, { S_SUBS, 3 }, { S_MAXQ, 5 }, { S_WIDE, 7 }, { S_SUBSIZE, 9 } };
+static const slot_t play_slots[] = { { S_SUBS, 4 }, { S_WIDE, 6 }, { S_SUBSIZE, 8 } };
 #define NSLOTS(v) ((int)(sizeof v / sizeof *v))
 
-static void save_config(void);
+static int g_switch_ui;   /* SELECT in the classic interface: every screen backs out, home() switches */
 
-static void bottom_light(int on)
+void bottom_light(int on)
 {
     if (R_FAILED(gspLcdInit())) return;
     if (on) GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
@@ -178,10 +199,63 @@ static void bottom_help(const char *lines)
 
 static void busy(const char *what)
 {
+    if (g_gui) { gui_busy(what); return; }
     consoleSelect(&bot);
     printf("\x1b[33m%s...\x1b[0m\n", what);
     consoleSelect(&top);
     present();
+}
+
+/* titles are UTF-8, the console font is CP437: a converted copy (4 rotating buffers) */
+static const char *con(const char *s)
+{
+    static char b[4][256];
+    static int k;
+    char *o = b[k++ & 3];
+    snprintf(o, 256, "%s", s ? s : "");
+    text_437(o);
+    return o;
+}
+
+/* history titles written by 0.2.x are CP437: back to UTF-8 (valid UTF-8 is left alone) */
+static int utf8_ok(const char *s)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p;) {
+        int n;
+        if (*p < 0x80) n = 0;
+        else if (*p >= 0xC2 && *p <= 0xDF) n = 1;
+        else if (*p >= 0xE0 && *p <= 0xEF) n = 2;
+        else if (*p >= 0xF0 && *p <= 0xF4) n = 3;
+        else return 0;
+        p++;
+        while (n--) { if ((*p & 0xC0) != 0x80) return 0; p++; }
+    }
+    return 1;
+}
+
+static void utf8_fix(char *s, size_t cap)
+{
+    static const unsigned short cp437[128] = {
+        0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7, 0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
+        0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9, 0x00FF, 0x00D6, 0x00DC, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
+        0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA, 0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+        0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+        0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4, 0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+        0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248, 0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+    };
+    if (utf8_ok(s)) return;
+    char o[600];
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p && n + 4 < sizeof o && n + 4 < cap; p++) {
+        unsigned c = *p < 0x80 ? *p : cp437[*p - 0x80];
+        if (c < 0x80) o[n++] = c;
+        else if (c < 0x800) { o[n++] = 0xC0 | c >> 6; o[n++] = 0x80 | (c & 63); }
+        else { o[n++] = 0xE0 | c >> 12; o[n++] = 0x80 | ((c >> 6) & 63); o[n++] = 0x80 | (c & 63); }
+    }
+    o[n] = 0;
+    memcpy(s, o, n + 1);
 }
 
 /* fit a string into n columns */
@@ -194,11 +268,12 @@ static void fit(char *out, const char *in, int n)
 }
 
 /* ------------------------------------------------------------ files */
-static void save_config(void)
+void save_config(void)
 {
     FILE *f = fopen(DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize);
+    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
+            g_ui_text ? "text" : "gui", g_pics, vp_gain);
     fclose(f);
 }
 
@@ -214,11 +289,15 @@ static void load_config(void)
         if (!strncmp(l, "maxq=", 5)) g_maxq = atoi(l + 5) >= 720 ? 720 : 480;
         if (!strncmp(l, "wide=", 5)) g_wide = atoi(l + 5) != 0;
         if (!strncmp(l, "subsize=", 8)) { overlay_set_size(atoi(l + 8)); g_subsize = overlay_size(); }
+        if (!strncmp(l, "ui=text", 7)) g_ui_text = 1;
+        if (!strncmp(l, "ui=gui", 6)) g_ui_text = 0;
+        if (!strncmp(l, "pics=", 5)) g_pics = atoi(l + 5) != 0;
+        if (!strncmp(l, "vol=", 4)) { int v = atoi(l + 4); vp_gain = v < 25 ? 25 : v > 400 ? 400 : v; }
     }
     fclose(f);
 }
 
-static void load_history(void)
+void load_history(void)
 {
     g_nhist = 0;
     FILE *f = fopen(DIR "/history.txt", "r");
@@ -236,26 +315,44 @@ static void load_history(void)
         snprintf(h->key, sizeof h->key, "%s", l);
         snprintf(h->ep, sizeof h->ep, "%s", t1);
         snprintf(h->title, sizeof h->title, "%s", t2);
+        h->cover[0] = 0;
+        utf8_fix(h->title, sizeof h->title);
+    }
+    fclose(f);
+    /* the covers the graphical interface shows: an own file, so history.txt keeps its format */
+    f = fopen(DIR "/covers.txt", "r");
+    if (!f) return;
+    while (fgets(l, sizeof l, f)) {
+        l[strcspn(l, "\r\n")] = 0;
+        char *t = strchr(l, '\t');
+        if (!t) continue;
+        *t++ = 0;
+        for (int i = 0; i < g_nhist; i++)
+            if (!strcmp(g_hist[i].key, l)) snprintf(g_hist[i].cover, sizeof g_hist[i].cover, "%s", t);
     }
     fclose(f);
 }
 
-static void save_history(void)
+void save_history(void)
 {
     FILE *f = fopen(DIR "/history.txt", "w");
     if (!f) return;
     for (int i = 0; i < g_nhist; i++) fprintf(f, "%s\t%s\t%s\n", g_hist[i].key, g_hist[i].ep, g_hist[i].title);
     fclose(f);
+    f = fopen(DIR "/covers.txt", "w");
+    if (!f) return;
+    for (int i = 0; i < g_nhist; i++) if (g_hist[i].cover[0]) fprintf(f, "%s\t%s\n", g_hist[i].key, g_hist[i].cover);
+    fclose(f);
 }
 
-static void make_key(const anime_t *a, char *out, size_t cap)
+void make_key(const anime_t *a, char *out, size_t cap)
 {
     if (a->al[0]) snprintf(out, cap, "al:%s:%s", a->al, a->id);
     else snprintf(out, cap, "mi:%s", a->id);
 }
 
 /* 1 = current format (al / id filled), 0 = a 0.1.x hianime entry */
-static int parse_key(const char *key, anime_t *a)
+int parse_key(const char *key, anime_t *a)
 {
     a->al[0] = a->id[0] = 0;
     if (!strncmp(key, "al:", 3)) {
@@ -269,7 +366,7 @@ static int parse_key(const char *key, anime_t *a)
     return 0;
 }
 
-static int hist_find(const anime_t *a)
+int hist_find(const anime_t *a)
 {
     for (int i = 0; i < g_nhist; i++) {
         anime_t h;
@@ -283,17 +380,18 @@ static int hist_find(const anime_t *a)
 static void history_update(const anime_t *a, const char *ep)
 {
     hist_t h;
+    int i = hist_find(a);
     make_key(a, h.key, sizeof h.key);
     snprintf(h.title, sizeof h.title, "%s", a->title);
     snprintf(h.ep, sizeof h.ep, "%s", ep);
-    int i = hist_find(a);
+    snprintf(h.cover, sizeof h.cover, "%s", a->cover[0] ? a->cover : i >= 0 ? g_hist[i].cover : "");
     if (i < 0) { if (g_nhist < HIST_MAX) g_nhist++; i = g_nhist - 1; }
     memmove(&g_hist[1], &g_hist[0], i * sizeof h);
     g_hist[0] = h;
     save_history();
 }
 
-static const char *history_ep(const anime_t *a)
+const char *history_ep(const anime_t *a)
 {
     int i = hist_find(a);
     return i >= 0 ? g_hist[i].ep : NULL;
@@ -308,7 +406,7 @@ static void draw_list(const char *title, int n, int sel, row_fn row, const char 
     consoleSelect(&top);
     consoleClear();
     char t[51];
-    fit(t, title, 50);
+    fit(t, con(title), 50);
     printf("\x1b[1;1H\x1b[36;1m%s\x1b[0m\n", t);
     printf("\x1b[2m-------------------------------------------------\x1b[0m");
     int first = sel - ROWS / 2;
@@ -342,9 +440,10 @@ static u32 list_nav(int *sel, int n, u32 k)
 static u32 wait_keys(void)
 {
     while (aptMainLoop()) {
+        if (g_switch_ui) return KEY_B | KEY_START;
         hidScanInput();
         u32 k = hidKeysDown();
-        if (k & KEY_SELECT) { apply_setting(S_SCREEN); if (*g_help) menu_settings(); k &= ~KEY_SELECT; }
+        if (k & KEY_SELECT) { g_switch_ui = 1; return KEY_B | KEY_START; }   /* graphical interface */
         if ((k & KEY_TOUCH) && *g_help) {
             int id = touched_slot(menu_slots, NSLOTS(menu_slots));
             if (id >= 0) { apply_setting(id); bottom_help(g_help); return KEY_TOUCH; }   /* callers redraw */
@@ -438,8 +537,10 @@ static void vp_status_cb(const char *title, const vp_state *st)
     }
     printf(" %dp %.0fk buf %ds\x1b[0m", st->height, st->net_kbps, (int)st->buffered);
     printf("\x1b[3;1H\x1b[2KA pause B stop </> 10s L/R 1min (sums)");
-    printf("\x1b[4;1H\x1b[2KX next  START go to min  SELECT scr off");
+    printf("\x1b[4;1H\x1b[2KX next  START go to min  SELECT screen");
     draw_slots(play_slots, NSLOTS(play_slots));
+    consoleSelect(&setc);   /* volume under the touch settings, like the subtitle size */
+    printf("\x1b[11;1H\x1b[2K  %-14s%3d%%  \x1b[2mZL - / ZR +\x1b[0m", "Volume", vp_gain);
     consoleSelect(&top);
     gfxFlushBuffers();
 }
@@ -452,9 +553,18 @@ static void vp_log_cb(const char *l)
     g_lastlog_new = 1;
 }
 
+/* ZL / ZR: "Volume 150%" in place of the subtitles for a moment */
+static const char *g_vol_txt;
+static u64 g_vol_until;
+static const char *sub_text(double pts)
+{
+    if (g_vol_txt && osGetTime() < g_vol_until) return g_vol_txt;
+    return g_subs_on ? subs_at(&g_subs, pts) : NULL;
+}
+
 static void vp_overlay_cb(u16 *fb, double pts)
 {
-    overlay_draw(fb, g_subs_on ? subs_at(&g_subs, pts) : NULL);
+    overlay_draw(fb, sub_text(pts));
 }
 
 static void vp_tick_cb(u32 k, double pts)
@@ -464,6 +574,17 @@ static void vp_tick_cb(u32 k, double pts)
         overlay_set_size(g_subsize + (k & KEY_DUP ? 25 : -25));
         g_subsize = overlay_size();
         save_config();
+    }
+    if (k & (KEY_ZL | KEY_ZR)) {   /* volume in 25 % steps, up to 4x for quiet videos */
+        int v = vp_gain + (k & KEY_ZR ? 25 : -25);
+        vp_gain = v < 25 ? 25 : v > 400 ? 400 : v;
+        save_config();
+        static char vt[2][24];   /* a new pointer each time, so the overlay redraws it */
+        static int vi;
+        vi ^= 1;
+        snprintf(vt[vi], sizeof vt[vi], "Volume %d%%", vp_gain);
+        g_vol_txt = vt[vi];
+        g_vol_until = osGetTime() + 1500;
     }
     if (k & KEY_X) { g_next_req = 1; vp_quit_req = 1; }
     if (k & KEY_SELECT) apply_setting(S_SCREEN);
@@ -476,24 +597,60 @@ static void vp_tick_cb(u32 k, double pts)
 
 static const u8 *vp_submask_cb(double pts, int *rows, int *changed)
 {
-    return overlay_mask(g_subs_on ? subs_at(&g_subs, pts) : NULL, rows, changed);
+    return overlay_mask(sub_text(pts), rows, changed);
 }
 
 static const vp_ui g_ui = { vp_log_cb, vp_status_cb, vp_overlay_cb, vp_tick_cb, vp_submask_cb };
 
+static void consoles_init(void)
+{
+    gfxSetWide(false);   /* the 8x8 console is 400 px wide (the graphical interface may have used 800) */
+    gfxSet3D(false);
+    consoleInit(GFX_TOP, &top);
+    consoleInit(GFX_BOTTOM, &bot);
+    consoleInit(GFX_BOTTOM, &setc);
+    consoleSetWindow(&bot, 1, 1, 40, SET_Y);                  /* (1-based) */
+    consoleSetWindow(&setc, 1, SET_Y + 1, 40, 30 - SET_Y);
+    consoleSelect(&bot);
+    app_log("consoles: wide %d, top fmt %d", gfxIsWide(), gfxGetScreenFormat(GFX_TOP));
+}
+
+/* the bottom screen's head while playing */
+static void play_header(const episode_t *e)
+{
+    consoleSelect(&bot);
+    printf("\x1b[36m%.40s\x1b[0m\nEpisode %s %.30s\n", con(g_show.title), e->num, con(e->title));
+    consoleSelect(&top);
+}
+
+/* graphical interface -> player: the classic status console on the bottom screen */
+static void video_screens(const episode_t *e)
+{
+    gui_suspend();
+    consoleInit(GFX_BOTTOM, &bot);
+    consoleInit(GFX_BOTTOM, &setc);
+    consoleSetWindow(&bot, 1, 1, 40, SET_Y);
+    consoleSetWindow(&setc, 1, SET_Y + 1, 40, 30 - SET_Y);
+    for (int i = 0; i < S_COUNT; i++) g_hit_row[i] = -9;
+    consoleSelect(&bot);
+    printf("\x1b[36;1mani3ds " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
+    printf("\x1b[2m---------------------------------------\x1b[0m\n");
+    play_header(e);
+}
+
 /* resolve + play episode index ei; returns 0 played, 1 next requested/finished, <0 error */
-static int play_episode(int ei, char *msg, size_t msglen)
+int play_episode(int ei, char *msg, size_t msglen)
 {
     episode_t *e = &g_eps[ei];
     char title[260], err[200];
     snprintf(title, sizeof title, "%s - Episode %s", g_show.title, e->num);
-    bottom_help("");
-    consoleSelect(&bot);
-    printf("\x1b[36m%.40s\x1b[0m\nEpisode %s %.30s\n", g_show.title, e->num, e->title);
-    consoleSelect(&top);
-    consoleClear();
-    printf("\x1b[12;1H   Fetching episode %s (%s)...\n   B is ignored until the stream opens.", e->num, g_mode);
-    present();
+    if (!g_gui) {
+        bottom_help("");
+        play_header(e);
+        consoleClear();
+        printf("\x1b[12;1H   Fetching episode %s (%s)...\n   B is ignored until the stream opens.", e->num, g_mode);
+        present();
+    }
 
     g_subs_url[0] = 0;
     subs_free(&g_subs);
@@ -552,11 +709,13 @@ static int play_episode(int ei, char *msg, size_t msglen)
             snprintf(vp_origin, sizeof vp_origin, "%s", s->origin);
             vp_start_at = resume;
             char perr[160];
+            if (g_gui) video_screens(e);
             g_playing = 1;
             int r = vp_play(s->url, s->referer, title, perr, sizeof perr);
             g_playing = 0;
             vp_start_at = 0;
-            consoleInit(GFX_TOP, &top);       /* the player owned the top screen */
+            if (g_gui) gui_resume();
+            else consoleInit(GFX_TOP, &top);  /* the player owned the top screen */
             if (g_asleep) { g_woke = 1; g_pos = g_sleep_pos; }   /* stopped for sleep: continue where the lid closed */
             if (g_reopen && !g_woke) {
                 resume = g_pos > 1 ? g_pos - 1 : 0;
@@ -567,9 +726,15 @@ static int play_episode(int ei, char *msg, size_t msglen)
                 g_woke = 0;
                 g_asleep = 0;
                 resume = g_pos > 3 ? g_pos - 2 : 0;
-                consoleClear();
-                printf("\x1b[12;1H   Welcome back - continuing at %d:%02d\n   (waiting for Wi-Fi)", (int)resume / 60, (int)resume % 60);
-                present();
+                if (g_gui) {
+                    static char wb[80];
+                    snprintf(wb, sizeof wb, "Welcome back - continuing at %d:%02d (waiting for Wi-Fi)", (int)resume / 60, (int)resume % 60);
+                    busy(wb);
+                } else {
+                    consoleClear();
+                    printf("\x1b[12;1H   Welcome back - continuing at %d:%02d\n   (waiting for Wi-Fi)", (int)resume / 60, (int)resume % 60);
+                    present();
+                }
                 logf_("woke up, continuing at %d:%02d\n", (int)resume / 60, (int)resume % 60);
                 if (!wait_wifi(30)) { snprintf(msg, msglen, "No Wi-Fi after sleep (stopped at %d:%02d)", (int)resume / 60, (int)resume % 60); return -1; }
                 break;   /* fresh server links: the old ones may have expired while asleep */
@@ -598,6 +763,12 @@ static int play_episode(int ei, char *msg, size_t msglen)
     }
 }
 
+/* back in a menu after playing: the bottom screen is only off while a video plays */
+static void bottom_on(void)
+{
+    if (g_bot_off) { g_bot_off = 0; bottom_light(1); }
+}
+
 /* ani-cli's post-episode menu */
 static void episode_session(int ei)
 {
@@ -605,13 +776,14 @@ static void episode_session(int ei)
     for (;;) {
         int r = play_episode(ei, msg, sizeof msg);
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X during playback: straight to next */
+        bottom_on();
         static const char *opts[] = { "next", "replay", "previous", "select episode", "back to search" };
         int sel = (r < 0 || ei + 1 >= g_neps) ? 1 : 0;
         for (;;) {
             consoleSelect(&top);
             consoleClear();
             char t[51];
-            fit(t, g_show.title, 50);
+            fit(t, con(g_show.title), 50);
             printf("\x1b[1;1H\x1b[36;1m%s\x1b[0m\n", t);
             printf("Episode %s of %d  (%s)\n\n", g_eps[ei].num, g_neps, g_mode);
             printf("%s%s\x1b[0m\n\n", r < 0 ? "\x1b[31m" : "\x1b[32m", msg);
@@ -640,7 +812,7 @@ static void episode_session(int ei)
 static void ep_row(int i, char *out, int w)
 {
     char t[64];
-    fit(t, g_eps[i].title, w - 8);
+    fit(t, con(g_eps[i].title), w - 8);
     snprintf(out, w + 1, "%5s  %s", g_eps[i].num, t);
 }
 
@@ -669,7 +841,7 @@ static void show_screen(const anime_t *a)
     }
     if (g_neps <= 0) {
         bottom_help("");
-        logf_("\x1b[31m%s: %s\x1b[0m\n", g_show.title, err);
+        logf_("\x1b[31m%s: %s\x1b[0m\n", con(g_show.title), err);
         present();
         return;
     }
@@ -703,7 +875,7 @@ static void res_row(int i, char *out, int w)
     char *sp = strchr(ty, ' ');
     if (sp) *sp = 0;
     int tw = w - 15;
-    fit(t, g_res[i].title, tw);
+    fit(t, con(g_res[i].title), tw);
     snprintf(out, w + 1, "%-*s %-5s %8s", tw, t, ty, info);
 }
 
@@ -727,7 +899,7 @@ static void search_screen(void)
     busy("searching");
     free(g_res); g_res = NULL;
     g_nres = ani_search(g_query, &g_res, err, sizeof err);
-    if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\n", g_query, err); return; }
+    if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\n", con(g_query), err); return; }
     int sel = 0;
     for (;;) {
         char title[300];
@@ -747,7 +919,7 @@ static void search_screen(void)
 static void hist_row(int i, char *out, int w)
 {
     char t[64];
-    fit(t, g_hist[i].title, w - 10);
+    fit(t, con(g_hist[i].title), w - 10);
     snprintf(out, w + 1, "%-*s  ep %s", w - 10, t, g_hist[i].ep);
 }
 
@@ -760,7 +932,7 @@ static void legacy_open(int hi)
     busy("finding the show on the new site");
     free(g_res); g_res = NULL;
     g_nres = ani_search(old.title, &g_res, err, sizeof err);
-    if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\nY removes the entry\n", old.title, err); return; }
+    if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\nY removes the entry\n", con(old.title), err); return; }
     int pick = -1;
     for (int i = 0; i < g_nres && pick < 0; i++) if (!strcasecmp(g_res[i].title, old.title)) pick = i;
     if (pick < 0) {
@@ -788,10 +960,12 @@ static void legacy_open(int hi)
     show_screen(&a);
 }
 
-static void home(void)
+/* 0 = leave the app, 1 = switch to the graphical interface */
+static int home(void)
 {
     int sel = 0;
     for (;;) {
+        if (g_switch_ui) { g_switch_ui = 0; g_ui_text = 0; save_config(); return 1; }
         load_history();
         if (sel >= g_nhist) sel = g_nhist ? g_nhist - 1 : 0;
         if (g_nhist) draw_list("ani3ds - continue watching", g_nhist, sel, hist_row, NULL);
@@ -802,12 +976,13 @@ static void home(void)
             printf("Nothing watched yet.\n\nPress \x1b[33mX\x1b[0m to search for an anime.\n");
             present();
         }
-        bottom_help(g_nhist ? "A continue   X search\nY remove from history\nSTART exit   SELECT bottom screen\nSettings: tap below\n"
-                            : "X search\nSTART exit   SELECT bottom screen\nSettings: tap below\n");
+        bottom_help(g_nhist ? "A continue   X search\nY remove from history\nSTART exit\nSELECT graphical interface\nSettings: tap below\n"
+                            : "X search\nSTART exit\nSELECT graphical interface\nSettings: tap below\n");
         u32 raw = wait_keys();
+        if (g_switch_ui) continue;
         u32 k = list_nav(&sel, g_nhist, raw & ~(KEY_L | KEY_R));
         if (!g_nhist) k = raw;
-        if (k & KEY_START) return;
+        if (k & KEY_START) return 0;
         if (k & KEY_X) search_screen();
         if ((k & KEY_Y) && g_nhist) {
             memmove(&g_hist[sel], &g_hist[sel + 1], (g_nhist - sel - 1) * sizeof g_hist[0]);
@@ -828,12 +1003,8 @@ static void home(void)
 int main(int argc, char **argv)
 {
     gfxInitDefault();
-    consoleInit(GFX_TOP, &top);
-    consoleInit(GFX_BOTTOM, &bot);
-    consoleInit(GFX_BOTTOM, &setc);
-    consoleSetWindow(&bot, 1, 1, 40, SET_Y);                  /* (1-based) */
-    consoleSetWindow(&setc, 1, SET_Y + 1, 40, 30 - SET_Y);
-    consoleSelect(&bot);
+    LightLock_Init(&g_loglock);
+    consoles_init();
     mkdir("sdmc:/3ds", 0777);
     mkdir(DIR, 0777);
     romfsInit();
@@ -863,13 +1034,20 @@ int main(int argc, char **argv)
         if (f) { vp_debug = 1; fclose(f); printf("debug logging on\n"); }
     }
 
-    home();
-    logf_("exit: home left\n");
+    for (;;) {   /* the graphical or the classic interface, switchable in either */
+        int sw;
+        if (g_ui_text) { consoles_init(); sw = home(); }
+        else sw = gui_run();
+        if (!sw) break;
+    }
+    if (g_gui == 0) consoles_init();
+    logf_("exit: interface left\n");
+    int busy_threads = gui_stop();
 
     subs_free(&g_subs);
     free(g_res); free(g_eps); free(g_src);
     logf_("exit: net\n");
-    net_exit();
+    if (!busy_threads) net_exit();   /* a worker still in a download would use curl after cleanup */
     logf_("exit: ac\n");
     acExit();
     ptmuExit();
