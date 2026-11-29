@@ -40,7 +40,7 @@ Since 0.3 it has a graphical interface that works like visiting miruro.cx: the s
 
 **Anime page:** A play the selected episode, Y synopsis / episode, L / R previous / next 100 episodes, tap SUB / DUB to switch
 
-**Classic interface (home):** A continue, X search, Y remove from history; settings: tap them on the bottom screen
+**Classic interface (home):** A continue, X search (scroll past the last result for more), Y remove from history; settings: tap them on the bottom screen
 
 **Playback:** A pause, B stop, Left/Right 10 s, L/R 1 min (presses add up and jump together 1 s after the last one), START go to a minute (number keyboard), Y subtitles, D-pad up/down subtitle size, X next episode, ZL/ZR volume (25 % steps up to 400 % for quiet videos, remembered), SELECT bottom screen off / on (back on when you return to the menus); tap subtitles / screen width (reopens at the same spot)
 

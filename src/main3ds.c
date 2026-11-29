@@ -53,6 +53,7 @@ static const char *g_help = "";  /* help text of the current screen, to redraw i
 static anime_t *g_res;          /* search results */
 static int g_nres;
 static char g_query[256];
+static char g_res_next[512];      /* cursor of the next results page ("" none) */
 
 anime_t g_show;                 /* the show whose episodes are listed */
 episode_t *g_eps;
@@ -867,6 +868,7 @@ static void show_screen(const anime_t *a)
 
 static void res_row(int i, char *out, int w)
 {
+    if (i >= g_nres) { snprintf(out, w + 1, "%-*s", w, "   ... more results"); return; }   /* the "load more" row */
     char t[64], info[24];
     if (g_res[i].dub) snprintf(info, sizeof info, "%d/%d", g_res[i].sub, g_res[i].dub);
     else snprintf(info, sizeof info, "%d", g_res[i].sub);
@@ -892,21 +894,52 @@ static int ask_query(void)
     return 1;
 }
 
+/* the site's next page of results (24 each), added to the list; 0 = nothing new */
+static int search_more(void)
+{
+    char err[200], next[512];
+    anime_t *r;
+    busy("loading more results");
+    int n = ani_search_page(g_query, g_res_next, &r, next, sizeof next, err, sizeof err);
+    if (n <= 0) { logf_("\x1b[31mmore results: %s\x1b[0m\n", err); return 0; }
+    anime_t *nv = realloc(g_res, (g_nres + n) * sizeof *g_res);
+    if (!nv) { free(r); g_res_next[0] = 0; return 0; }
+    g_res = nv;
+    int add = 0;
+    for (int i = 0; i < n; i++) {
+        int dup = 0;
+        for (int k = 0; k < g_nres + add && !dup; k++) dup = !strcmp(g_res[k].id, r[i].id);
+        if (!dup) g_res[g_nres + add++] = r[i];
+    }
+    free(r);
+    g_nres += add;
+    snprintf(g_res_next, sizeof g_res_next, "%s", add ? next : "");
+    return add;
+}
+
 static void search_screen(void)
 {
     if (!ask_query()) return;
     char err[200];
     busy("searching");
     free(g_res); g_res = NULL;
-    g_nres = ani_search(g_query, &g_res, err, sizeof err);
+    g_nres = ani_search_page(g_query, NULL, &g_res, g_res_next, sizeof g_res_next, err, sizeof err);
     if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\n", con(g_query), err); return; }
     int sel = 0;
     for (;;) {
         char title[300];
+        int rows = g_nres + (g_res_next[0] ? 1 : 0);   /* last row: more results, like the site's endless list */
         snprintf(title, sizeof title, "Results for \"%s\"", g_query);
-        draw_list(title, g_nres, sel, res_row, "\x1b[2mnumbers: episodes sub/dub\x1b[0m");
+        draw_list(title, rows, sel, res_row, "\x1b[2mnumbers: episodes sub/dub\x1b[0m");
         bottom_help("A open   B back   X new search\n");
-        u32 k = list_nav(&sel, g_nres, wait_keys());
+        u32 raw = wait_keys();
+        u32 k = list_nav(&sel, rows, raw);
+        if (sel == g_nres && g_res_next[0] && ((raw & (KEY_DOWN | KEY_RIGHT | KEY_R)) || (k & KEY_A))) {
+            search_more();   /* moved down onto the last row, or A on it: load the next page */
+            if (sel >= g_nres) sel = g_nres - 1;
+            continue;
+        }
+        if (sel >= g_nres && (k & KEY_A)) continue;
         if (k & (KEY_B | KEY_START)) return;
         if (k & KEY_X) { search_screen(); return; }
         if (k & KEY_A) {
