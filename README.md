@@ -4,7 +4,7 @@ ani-cli for the **New 3DS**: search anime, pick an episode and stream it, with s
 
 Uses the same source as ani-cli 5.2 (miruro).
 
-Since 0.3 it has a graphical interface that works like visiting miruro.cx: the site's home page sections, search, and a page per anime with its episodes, with covers and backdrops on both screens. The classic text interface is still there (Settings → Interface).
+Since 0.3 it has a graphical interface that works like visiting a website: the site's home page sections, search, and a page per anime with its episodes, with covers and backdrops on both screens. The classic text interface is still there (Settings → Interface).
 
 ## Graphical interface
 - **Home** like the site's: Continue watching (your history), Spotlight, New episodes (sub and dub), Airing now, Upcoming, as rows of covers
