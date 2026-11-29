@@ -70,6 +70,41 @@ static void present(void) { gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlan
 static LightLock g_loglock;
 
 /* log.txt only (any thread) */
+/* links in log.txt are cut to host + file name: the log still shows which server and file it was,
+ * but a shared log holds no working link (no token, no path). The debug file keeps them whole. */
+static void redact(const char *in, char *out, size_t cap)
+{
+    size_t n = 0;
+    while (*in && n + 1 < cap) {
+        if (vp_debug || (strncmp(in, "http://", 7) && strncmp(in, "https://", 8))) { out[n++] = *in++; continue; }
+        const char *h = strstr(in, "://") + 3, *e = h;
+        while (*e && !strchr(" \t\n\r\"'()<>", *e)) e++;          /* end of the link */
+        const char *p = h;
+        while (p < e && *p != '/' && *p != '?') p++;                 /* end of the host */
+        const char *q = p;
+        while (q < e && *q != '?' && *q != '#') q++;                 /* end of the path */
+        const char *f = q;
+        while (f > p && f[-1] != '/') f--;                            /* last path part */
+        int multi = f > p + 1;
+        n += snprintf(out + n, cap - n, "%.*s%s%.*s%s", (int)(p - in), in, multi ? "/\xe2\x80\xa6/" : (p < q ? "/" : ""),
+                      (int)(q - f), f, q < e ? "?(hidden)" : "");
+        if (n >= cap) n = cap - 1;
+        in = e;
+    }
+    out[n] = 0;
+}
+
+static void log_put(const char *s)   /* to log.txt, under the lock */
+{
+    char r[700];
+    redact(s, r, sizeof r);
+    LightLock_Lock(&g_loglock);
+    fputs(r, g_logf);
+    if (!r[0] || r[strlen(r) - 1] != '\n') fputc('\n', g_logf);
+    fflush(g_logf);
+    LightLock_Unlock(&g_loglock);
+}
+
 void app_log(const char *fmt, ...)
 {
     char b[512];
@@ -78,11 +113,7 @@ void app_log(const char *fmt, ...)
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
     if (!g_logf) return;
-    LightLock_Lock(&g_loglock);
-    fputs(b, g_logf);
-    if (!b[0] || b[strlen(b) - 1] != '\n') fputc('\n', g_logf);
-    fflush(g_logf);
-    LightLock_Unlock(&g_loglock);
+    log_put(b);
 }
 
 static void logf_(const char *fmt, ...)
@@ -92,7 +123,7 @@ static void logf_(const char *fmt, ...)
     va_start(a, fmt);
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
-    if (g_logf) { LightLock_Lock(&g_loglock); fputs(b, g_logf); fflush(g_logf); LightLock_Unlock(&g_loglock); }
+    if (g_logf && b[0] && strcmp(b, "\n")) log_put(b);
     if (g_gui) return;   /* the graphical interface owns the screens (no console framebuffer) */
     consoleSelect(&bot);
     printf("%.118s", b);
@@ -549,7 +580,7 @@ static void vp_status_cb(const char *title, const vp_state *st)
 /* may run on the player's network/decoder threads: file + buffer only, no console */
 static void vp_log_cb(const char *l)
 {
-    if (g_logf) { fprintf(g_logf, "%s\n", l); fflush(g_logf); }
+    if (g_logf) log_put(l);
     snprintf(g_lastlog, sizeof g_lastlog, "%.118s", l);
     g_lastlog_new = 1;
 }
@@ -670,8 +701,12 @@ int play_episode(int ei, char *msg, size_t msglen)
             int k = ani_pick(g_src, g_nsrc, g_maxq, err, sizeof err);
             if (k < 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
             source_t *s = &g_src[k];
-            if (g_logf) fprintf(g_logf, "server %s %s/%s %dp\nstream %s\nreferer %s origin %s\nsubs %s\n",
-                                s->track, s->provider, s->server, s->height, s->url, s->referer, s->origin, s->subs);
+            if (g_logf) {
+                app_log("server %s %s/%s %dp", s->track, s->provider, s->server, s->height);
+                app_log("stream %s", s->url);
+                app_log("referer %s origin %s", s->referer, s->origin);
+                app_log("subs %s", s->subs);
+            }
             logf_("server %s/%s %dp (%s)\n", s->provider, s->server, s->height,
                   !strcmp(s->track, "ssub") ? (s->subs[0] ? "soft subs" : "no subs") : !strcmp(s->track, "sub") ? "hard subs" : "dub");
             if (strcmp(g_subs_url, s->subs)) {   /* subtitles belong to the provider */
@@ -1042,6 +1077,10 @@ int main(int argc, char **argv)
     mkdir(DIR, 0777);
     romfsInit();
     g_logf = fopen(DIR "/log.txt", "w");
+    {   /* sdmc:/3ds/ani3ds/debug present -> verbose player log with full links in log.txt */
+        FILE *f = fopen(DIR "/debug", "r");
+        if (f) { vp_debug = 1; fclose(f); }
+    }
     static aptHookCookie cpu_cookie;
     cpu_config();
     aptHook(&cpu_cookie, cpu_hook, NULL);
@@ -1055,6 +1094,16 @@ int main(int argc, char **argv)
     u32 *socbuf = memalign(0x1000, SOC_SIZE);
     Result rc = socbuf ? socInit(socbuf, SOC_SIZE) : -1;
     if (R_FAILED(rc)) printf("\x1b[31msocInit failed: %08lx\x1b[0m\n", (unsigned long)rc);
+    {   /* TLS randomness: the portlib's mbedtls_hardware_poll takes it from ssl:C (and does not
+         * check errors), so that service must be open before the first https request */
+        Result sr = sslcInit(0);
+        u8 rb[16] = { 0 };
+        Result gr = R_SUCCEEDED(sr) ? sslcGenerateRandomData(rb, sizeof rb) : -1;
+        int nz = 0;
+        for (int i = 0; i < 16; i++) nz |= rb[i];
+        app_log("ssl:C %08lx, random %08lx %s", (unsigned long)sr, (unsigned long)gr, nz ? "ok" : "EMPTY");
+        if (R_FAILED(sr) || R_FAILED(gr) || !nz) printf("\x1b[31mno secure random numbers (ssl:C)\x1b[0m\n");
+    }
     acInit();                    /* Wi-Fi status, to wait for the access point after sleep */
     ptmuInit();                  /* lid state: the player pauses while it is closed */
     aptSetSleepAllowed(true);    /* closing the lid sleeps; playback continues when it opens */
@@ -1062,10 +1111,6 @@ int main(int argc, char **argv)
     if (net_init("romfs:/ca-bundle")) printf("\x1b[31mnetwork init failed\x1b[0m\n");
     printf("ready (%.1fs)\n", (osGetTime() - t0) / 1000.0);
     load_config();
-    {   /* sdmc:/3ds/ani3ds/debug present -> verbose player log in log.txt */
-        FILE *f = fopen(DIR "/debug", "r");
-        if (f) { vp_debug = 1; fclose(f); printf("debug logging on\n"); }
-    }
 
     for (;;) {   /* the graphical or the classic interface, switchable in either */
         int sw;
@@ -1084,6 +1129,7 @@ int main(int argc, char **argv)
     logf_("exit: ac\n");
     acExit();
     ptmuExit();
+    sslcExit();
     if (g_bot_off) bottom_light(1);
     logf_("exit: soc, gfx\n");
     if (g_logf) fclose(g_logf);

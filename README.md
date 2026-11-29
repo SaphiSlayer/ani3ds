@@ -64,8 +64,8 @@ Or download `ani3ds.cia` from [Releases](https://github.com/affemitwaffe091/ani3
 - The app refuses streams larger than 1920x720
 
 ## Files on the SD card (`sdmc:/3ds/ani3ds/`)
-- `history.txt` (keyed on AniList ids like ani-cli; entries from 0.1.x are converted when you open them), `covers.txt` (the history's cover pictures, kept apart so `history.txt` keeps its format), `config.txt` (mode, subtitles, `maxq=`, `wide=`, `subsize=`, `ui=gui|text`, `pics=`, `vol=`), `log.txt`
-- `debug` (empty file): verbose player log (decode times, A/V sync, network) for testing
+- `history.txt` (keyed on AniList ids like ani-cli; entries from 0.1.x are converted when you open them), `covers.txt` (the history's cover pictures, kept apart so `history.txt` keeps its format), `config.txt` (mode, subtitles, `maxq=`, `wide=`, `subsize=`, `ui=gui|text`, `pics=`, `vol=`), `log.txt` (links in it are shortened to host and file name, so a shared log contains no working stream link)
+- `debug` (empty file): verbose player log (decode times, A/V sync, network) with full links, for testing
 - `nol2` (empty file): run with the New 3DS L2 cache off
 
 ## Building
