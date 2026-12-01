@@ -108,11 +108,14 @@ static void url_encode_query(const char *q, char *out, size_t cap)
     out[n] = 0;
 }
 
-static char *get_page(const char *url, const char *ref, const char *origin, char *err, size_t errlen)
+static char *get_page_on(const char *url, const char *ref, const char *origin,
+                         char *err, size_t errlen, CURL *worker, long timeout_ms)
 {
     long st;
     char e[200];
-    char *body = net_get2(url, ref, origin, &st, NULL, e, sizeof e);
+    char *body = worker ? net_get2_final_on(worker, url, ref, origin, &st, NULL, e, sizeof e,
+                                            timeout_ms, NULL, 0) :
+                          net_get2(url, ref, origin, &st, NULL, e, sizeof e);
     if (!body) { set_err(err, errlen, "connection error: %s", e); return NULL; }
     if (strstr(body, "<title>Just a moment")) {
         free(body);
@@ -129,14 +132,19 @@ static char *get_page(const char *url, const char *ref, const char *origin, char
     return body;
 }
 
-static jdoc *get_data(const char *url, char *err, size_t errlen)
+static jdoc *get_data_on(const char *url, char *err, size_t errlen, CURL *worker, long timeout_ms)
 {
-    char *page = get_page(url, NULL, NULL, err, errlen);
+    char *page = get_page_on(url, NULL, NULL, err, errlen, worker, timeout_ms);
     if (!page) return NULL;
     jdoc *d = js_page(page);
     free(page);
     if (!d || !js_roots(d)) { js_free(d); set_err(err, errlen, "site changed (no page data)%s", ""); return NULL; }
     return d;
+}
+
+static jdoc *get_data(const char *url, char *err, size_t errlen)
+{
+    return get_data_on(url, err, errlen, NULL, 30000L);
 }
 
 /* ------------------------------------------------------------ show entries */
@@ -354,12 +362,12 @@ static int cmp_ep(const void *a, const void *b)
 
 #define EP_DESC_MAX 400
 
-int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t errlen)
+int ani_show_on(CURL *worker, const char *id, anime_t *info, episode_t **out, char *err, size_t errlen)
 {
     *out = NULL;
     char url[300];
     snprintf(url, sizeof url, ANI_BASE "/watch/%s/x?ep=1", id);
-    jdoc *d = get_data(url, err, errlen);
+    jdoc *d = get_data_on(url, err, errlen, worker, 30000L);
     if (!d) return -1;
     const jval *m = info ? js_find(d, "media", is_media) : NULL;
     anime_t t;
@@ -411,6 +419,11 @@ int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t e
     if (!n) { free(v); set_err(err, errlen, "no episodes found%s", ""); return 0; }
     *out = v;
     return n;
+}
+
+int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t errlen)
+{
+    return ani_show_on(NULL, id, info, out, err, errlen);
 }
 
 int ani_episodes(const char *id, episode_t **out, char *err, size_t errlen)
@@ -467,7 +480,13 @@ static int add_provider(const char *track, const jval *prov, int want_subs, sour
             const jval *strm = js_val(st);
             const char *url = js_str(js_get(strm, "url"));
             if (!url || strncmp(url, "http", 4)) continue;
-            if (*n == *cap) { *cap *= 2; *v = realloc(*v, *cap * sizeof **v); }
+            if (*n == *cap) {
+                int next = *cap * 2;
+                source_t *larger = realloc(*v, next * sizeof **v);
+                if (!larger) return -1;
+                *v = larger;
+                *cap = next;
+            }
             source_t *s = &(*v)[(*n)++];
             memset(s, 0, sizeof *s);
             cpy(s->track, sizeof s->track, track);
@@ -478,6 +497,28 @@ static int add_provider(const char *track, const jval *prov, int want_subs, sour
             if (org && org[0]) cpy(s->origin, sizeof s->origin, org);
             else if (ref) origin_of(ref, s->origin, sizeof s->origin);
             cpy(s->subs, sizeof s->subs, subs);
+            const jval *listed = js_get(prov, "subtitles");
+            for (const jslot *it = js_first(listed); it; it = js_next(it)) {
+                const char *file = js_str(js_get(js_val(it), "file"));
+                if (file && file[0]) s->nsubtitle++;
+            }
+            if (s->nsubtitle) {
+                s->subtitle = calloc(s->nsubtitle, sizeof *s->subtitle);
+                if (!s->subtitle) return -1;
+            }
+            int index = 0;
+            for (const jslot *it = js_first(listed); it; it = js_next(it)) {
+                const jval *t = js_val(it);
+                const char *file = js_str(js_get(t, "file"));
+                const char *lang = js_str(js_get(t, "language"));
+                const char *label = js_str(js_get(t, "label"));
+                if (!file || !file[0]) continue;
+                subtitle_track_t *sub = &s->subtitle[index++];
+                cpy(sub->file, sizeof sub->file, file);
+                cpy(sub->lang, sizeof sub->lang, lang && lang[0] ? lang : label && label[0] ? label : "unknown");
+                cpy(sub->label, sizeof sub->label, label && label[0] ? label : sub->lang);
+                sub->preferred = js_true(js_get(t, "default"));
+            }
             const char *fmt = js_str(js_get(strm, "format"));
             s->hls = fmt ? strstr(fmt, "hls") != NULL : strstr(url, ".m3u8") != NULL;
             if (!s->hls) {   /* direct file: trust the listed quality ("720p"), unknown = may try */
@@ -490,22 +531,24 @@ static int add_provider(const char *track, const jval *prov, int want_subs, sour
     return added;
 }
 
-int ani_sources(const char *id, const char *ep, const char *mode, source_t **out, char *err, size_t errlen)
+static int ani_sources_on(const char *id, const char *ep, const char *mode, source_t **out,
+                          char *err, size_t errlen, CURL *worker, long timeout_ms)
 {
     *out = NULL;
     char url[300];
     snprintf(url, sizeof url, ANI_BASE "/watch/%s/x?ep=%s", id, ep);
-    jdoc *d = get_data(url, err, errlen);
+    jdoc *d = get_data_on(url, err, errlen, worker, timeout_ms);
     if (!d) return -1;
     const jval *tracks = js_find(d, "tracks", is_tracks);
-    /* ani-cli tries ssub, then sub; here: soft subs with an English track, then hard subs,
-     * then soft subs without English text. dub is dub only. */
+    /* Collect all subtitle providers. The picker prioritizes sources with the selected
+     * language, then English soft subtitles, hard subtitles, and sources without text. */
     static const struct { const char *track; int subs; } sub_order[] = { { "ssub", 1 }, { "sub", -1 }, { "ssub", 0 } },
                                                           dub_order[] = { { "dub", -1 } };
     int dub = !strcmp(mode, "dub");
     int passes = dub ? 1 : 3;
     int cap = 32, n = 0;
     source_t *v = calloc(cap, sizeof *v);
+    if (!v) { js_free(d); set_err(err, errlen, "out of memory", ""); return -1; }
     for (int p = 0; p < passes; p++) {
         const char *want = dub ? dub_order[p].track : sub_order[p].track;
         int ws = dub ? dub_order[p].subs : sub_order[p].subs;
@@ -514,7 +557,12 @@ int ani_sources(const char *id, const char *ep, const char *mode, source_t **out
             const char *name = js_str(js_get(tr, "track"));
             if (!name || strcmp(name, want)) continue;
             for (const jslot *pv = js_first(js_get(tr, "providers")); pv; pv = js_next(pv))
-                add_provider(name, js_val(pv), ws, &v, &n, &cap);
+                if (add_provider(name, js_val(pv), ws, &v, &n, &cap) < 0) {
+                    js_free(d);
+                    ani_sources_free(v, n);
+                    set_err(err, errlen, "out of memory", "");
+                    return -1;
+                }
         }
     }
     js_free(d);
@@ -526,6 +574,135 @@ int ani_sources(const char *id, const char *ep, const char *mode, source_t **out
     }
     *out = v;
     return n;
+}
+
+int ani_sources(const char *id, const char *ep, const char *mode, source_t **out, char *err, size_t errlen)
+{
+    return ani_sources_on(id, ep, mode, out, err, errlen, NULL, 30000L);
+}
+
+void ani_sources_free(source_t *v, int n)
+{
+    if (!v) return;
+    for (int i = 0; i < n; i++) {
+        free(v[i].master);
+        free(v[i].subtitle);
+    }
+    free(v);
+}
+
+/* Miruro providers use several code systems for the same language. Some providers
+ * also use short nonstandard codes such as "du" and "sw". The site labels in
+ * those cases identify Dutch and Swedish respectively. */
+static const char *canonical_language(const subtitle_track_t *track)
+{
+    static const struct { const char *from, *to; } aliases[] = {
+        { "eng", "en" }, { "English", "en" }, { "ara", "ar" },
+        { "ch", "zh" }, { "chi", "zh" }, { "cz", "cs" }, { "cze", "cs" },
+        { "dan", "da" }, { "du", "nl" }, { "dut", "nl" },
+        { "fin", "fi" }, { "fre", "fr" }, { "ger", "de" },
+        { "gre", "el" }, { "gr", "el" }, { "heb", "he" },
+        { "hin", "hi" }, { "hun", "hu" }, { "in", "id" },
+        { "ind", "id" }, { "ita", "it" }, { "jpn", "ja" },
+        { "kor", "ko" }, { "nob", "no" }, { "po", "pl" },
+        { "pol", "pl" }, { "por", "pt" }, { "rum", "ro" },
+        { "rus", "ru" }, { "sp", "es" }, { "spa", "es" },
+        { "swe", "sv" }, { "tha", "th" }, { "tu", "tr" },
+        { "tur", "tr" }, { "vie", "vi" }
+    };
+    if (!strcasecmp(track->lang, "sw") && !strncasecmp(track->label, "Swedish", 7))
+        return "sv";
+    for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++)
+        if (!strcasecmp(track->lang, aliases[i].from)) return aliases[i].to;
+    return track->lang;
+}
+
+/* Language is episode-local, but the user's last choice is retained in config.txt.
+ * Preserve a working English fallback when the preferred language is absent. */
+void ani_select_subtitles(source_t *v, int n, const char *language)
+{
+    subtitle_track_t requested = { 0 };
+    cpy(requested.lang, sizeof requested.lang, language);
+    const char *wanted = canonical_language(&requested);
+    for (int i = 0; i < n; i++) {
+        source_t *s = &v[i];
+        const subtitle_track_t *best = NULL, *english = NULL;
+        s->subs_match = 0;
+        for (int j = 0; j < s->nsubtitle; j++) {
+            const subtitle_track_t *t = &s->subtitle[j];
+            const char *code = canonical_language(t);
+            int match = !strcasecmp(code, wanted) ||
+                        (!strncasecmp(code, wanted, strlen(wanted)) &&
+                         code[strlen(wanted)] == '-');
+            int en = !strcasecmp(code, "en") || !strncasecmp(t->label, "English", 7);
+            if ((match || (!strcasecmp(wanted, "en") && en)) && (!best || t->preferred)) best = t;
+            if (en && (!english || t->preferred)) english = t;
+        }
+        s->subs_match = best != NULL;
+        const subtitle_track_t *selected = best ? best : english;
+        snprintf(s->subs, sizeof s->subs, "%s", selected ? selected->file : "");
+    }
+}
+
+/* Use the same provider list and language matching as playback. No HLS playlist or
+ * media segment is probed, so each check is one watch-page request. */
+int ani_episode_subtitle(CURL *worker, const char *id, const char *ep, const char *language,
+                         subtitle_language_t *seen, int *nseen, int cap)
+{
+    source_t *sources = NULL;
+    char err[160] = "";
+    int count = ani_sources_on(id, ep, "sub", &sources, err, sizeof err, worker, 8000L);
+    if (count < 1) {
+        net_log("subtitle check ep=%s: %s", ep, err);
+        if (!strcmp(err, "HTTP 429 from site")) return -3;
+        return strstr(err, "no sub source") ? 0 : -1;
+    }
+    ani_select_subtitles(sources, count, language);
+    int available = 0;
+    for (int i = 0; i < count; i++) {
+        const source_t *source = &sources[i];
+        if (strcmp(source->track, "ssub")) continue;
+        if (source->subs_match) available = 1;
+        for (int t = 0; t < source->nsubtitle; t++) {
+            const subtitle_track_t *track = &source->subtitle[t];
+            const char *code = canonical_language(track);
+            int known = 0;
+            for (int k = 0; k < *nseen; k++)
+                if (!strcasecmp(seen[k].lang, code)) { known = 1; break; }
+            if (!known && *nseen < cap) {
+                subtitle_language_t *entry = &seen[(*nseen)++];
+                cpy(entry->lang, sizeof entry->lang, code);
+                cpy(entry->label, sizeof entry->label, track->label);
+            }
+        }
+    }
+    ani_sources_free(sources, count);
+    return available;
+}
+
+int ani_subtitle_languages(const source_t *v, int n, subtitle_track_t *out, int cap)
+{
+    int count = 0;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < v[i].nsubtitle; j++) {
+            const subtitle_track_t *t = &v[i].subtitle[j];
+            const char *language = canonical_language(t);
+            int found = 0;
+            for (int k = 0; k < count; k++)
+                if (!strcasecmp(out[k].lang, language)) {
+                    if (strlen(t->label) < strlen(out[k].label))
+                        cpy(out[k].label, sizeof out[k].label, t->label);
+                    found = 1;
+                    break;
+                }
+            if (!found && count < cap) {
+                out[count] = *t;
+                cpy(out[count].lang, sizeof out[count].lang, language);
+                out[count].file[0] = 0;
+                count++;
+            }
+        }
+    return count;
 }
 
 /* best variant height that fits maxq in an HLS master playlist (same rules as the player's
@@ -560,47 +737,78 @@ static int master_fit(const char *m3u, int maxq, int *wout)
     return best;
 }
 
-static int probe(source_t *s, int maxq)
+static int probe(source_t *s, int maxq, CURL *client)
 {
-    if (!s->hls) return s->height > 0 ? (s->height <= maxq ? s->height : -1) : 1;
-    long st;
+    if (!s->hls) return s->height == 0 ? 1 :
+                        s->height > maxq ? -1 : s->height;
+    long st = 0;
     char e[200];
-    char *m = net_get2(s->url, s->referer, s->origin, &st, NULL, e, sizeof e);
-    int h;
-    if (!m || st != 200 || !strstr(m, "#EXTM3U")) h = -2;
-    else h = master_fit(m, maxq, &s->width);
-    free(m);
+    size_t size = 0;
+    char *m = net_get2_final_on(client, s->url, s->referer, s->origin, &st, &size, e, sizeof e,
+                                12000L, s->final_url, sizeof s->final_url);
+    if (!m || st != 200 || !strstr(m, "#EXTM3U")) {
+        net_log("playlist rejected %s (HTTP %ld, %s)\n", s->url, st, e);
+        free(m);
+        return -2;
+    }
+    int h = master_fit(m, maxq, &s->width);
+    if (h > 0 && size <= 65536) s->master = m;
+    else free(m);
     return h;
 }
 
-static int same_group(const source_t *a, const source_t *b)
+static int source_group(const source_t *s)
 {
-    return !strcmp(a->track, b->track) && !a->subs[0] == !b->subs[0];
+    if (!strcmp(s->track, "dub")) return 0;
+    if (!strcmp(s->track, "ssub") && s->subs_match) return 0;
+    if (!strcmp(s->track, "ssub") && s->subs[0]) return 1;
+    if (!strcmp(s->track, "sub")) return 2;
+    return 3;
 }
 
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
 {
-    int best = -1, probes = 0;
-    const source_t *skip = NULL;
-    for (int i = 0; i < n && probes < 8; i++) {
-        source_t *s = &v[i];
-        /* groups (soft subs, hard subs, soft without English) are in preference order:
-         * a fitting stream of an earlier group wins over a taller one of a later group */
-        if (best >= 0 && !same_group(&v[best], s)) break;
-        if (s->height == -3) continue;   /* failed to play */
-        /* a provider's servers on the same host are mirrors of the same encodes: once one
-         * answered, skip the others (different hosts, like bee's VidPlay, can differ) */
-        if (skip && !strcmp(skip->track, s->track) && !strcmp(skip->provider, s->provider) &&
-            !strcmp(skip->referer, s->referer)) continue;
-        if (!s->height || !s->hls) { s->height = probe(s, maxq); probes++; }
-        int h = s->height;
-        if (h >= maxq) return i;
-        if (h > 0 && (best < 0 || h > v[best].height)) best = i;
-        if (h == -1 || h > 0) skip = s;
+    CURL *client = curl_easy_init();
+    if (!client) { snprintf(err, errlen, "cannot start network request"); return -1; }
+    int probes = 0, chosen = -1;
+    for (int group = 0; group < 4; group++) {
+        int best = -1;
+        const source_t *mirror = NULL;
+        for (int i = 0; i < n; i++) {
+            source_t *s = &v[i];
+            if (source_group(s) != group || s->height == -3 || s->height == -2)
+                continue;
+            /* One answering mirror establishes the provider's available qualities.
+             * A failed mirror never suppresses another host. After playback fails,
+             * its -3 state lets the next listed mirror be tried on the next pass. */
+            if (mirror && !strcmp(mirror->provider, s->provider) &&
+                !strcmp(mirror->referer, s->referer) &&
+                !strcmp(mirror->origin, s->origin)) continue;
+            int duplicate = 0;
+            for (int j = 0; j < i; j++)
+                if ((v[j].height == -3 || v[j].height == -2) &&
+                    !strcmp(v[j].url, s->url) &&
+                    !strcmp(v[j].referer, s->referer) &&
+                    !strcmp(v[j].origin, s->origin))
+                    duplicate = 1;
+            if (duplicate) { s->height = -3; continue; }
+            if (!s->hls && s->height > maxq) s->height = -1;
+            if (!s->height) {
+                if (probes == 8) { chosen = best >= 0 ? best : -2; goto done; }
+                s->height = probe(s, maxq, client);
+                probes++;
+            }
+            if (s->height == -1) { mirror = s; continue; }
+            if (s->height == maxq) { chosen = i; goto done; }
+            if (s->height > 0) {
+                mirror = s;
+                if (best < 0 || s->height > v[best].height) best = i;
+            }
+        }
+        if (best >= 0) { chosen = best; goto done; }
     }
-    if (best >= 0) return best;
-    char m[32];
-    snprintf(m, sizeof m, "%dp", maxq);
-    set_err(err, errlen, "no stream up to %s found (only larger ones?)", m);
-    return -1;
+    snprintf(err, errlen, "no reachable stream up to %dp from %d listed sources", maxq, n);
+done:
+    curl_easy_cleanup(client);
+    return chosen;
 }

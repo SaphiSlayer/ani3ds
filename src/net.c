@@ -13,12 +13,32 @@
 #ifdef __3DS__
 #include <3ds.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/debug.h>
+#include "app.h"
 #include <mbedtls/x509_crt.h>
 static mbedtls_x509_crt g_cacert;
 static int g_cacert_ok;
 static LightLock g_locks[CURL_LOCK_DATA_LAST];
+/* Only record-parser reasons are emitted. Never log handshake dumps or keys. */
+static void record_reason(void *ctx, int level, const char *file, int line, const char *msg)
+{
+    const char *reasons[] = { "unknown record type", "version mismatch", "handshake message too short",
+        "bad message length", "invalid CCS message", "invalid alert message", "invalid zero-length message" };
+    if (level != 1) return;
+    for (size_t i = 0; i < sizeof reasons / sizeof reasons[0]; i++) {
+        const char *match = strstr(msg, reasons[i]);
+        if (match) {
+            u32 tid = 0;
+            svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+            app_log("TLS parser thread %lu line %d: %.96s", (unsigned long)tid, line, match);
+            break;
+        }
+    }
+}
+
 static CURLcode sslctx_cb(CURL *curl, void *sslctx, void *parm)
 {
+    mbedtls_ssl_conf_dbg(sslctx, record_reason, NULL);
     if (g_cacert_ok) mbedtls_ssl_conf_ca_chain((mbedtls_ssl_config *)sslctx, &g_cacert, NULL);
     return CURLE_OK;
 }
@@ -41,6 +61,7 @@ void (*net_log)(const char *fmt, ...) = nolog;
 int net_init(const char *ca_bundle)
 {
 #ifdef __3DS__
+    mbedtls_debug_set_threshold(1);
     mbedtls_x509_crt_init(&g_cacert);
     if (ca_bundle) {
         int r = mbedtls_x509_crt_parse_file(&g_cacert, ca_bundle);
@@ -54,10 +75,10 @@ int net_init(const char *ca_bundle)
 #endif
     if (curl_global_init(CURL_GLOBAL_DEFAULT)) return -1;
     g_share = curl_share_init();
-    curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
     curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
     curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-    curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+    /* libcurl does not support sharing live connections across concurrent threads.
+     * DNS and TLS session caching remain enabled. */
     curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, lk);
     curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, ulk);
     return 0;
@@ -71,10 +92,9 @@ void net_exit(void)
 }
 
 /* used by the player's download threads too */
-void pb_curl_prepare(void *ce)
+static void prepare(CURL *e, int shared)
 {
-    CURL *e = ce;
-    curl_easy_setopt(e, CURLOPT_SHARE, g_share);
+    if (shared) curl_easy_setopt(e, CURLOPT_SHARE, g_share);
     curl_easy_setopt(e, CURLOPT_COOKIEFILE, "");
     curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(e, CURLOPT_MAXREDIRS, 10L);
@@ -90,6 +110,8 @@ void pb_curl_prepare(void *ce)
     curl_easy_setopt(e, CURLOPT_BUFFERSIZE, 65536L);
 #endif
 }
+
+void pb_curl_prepare(void *ce) { prepare(ce, 1); }
 
 typedef struct { char *p; size_t n, cap; } buf_t;
 static size_t on_body(char *d, size_t sz, size_t n, void *u)
@@ -114,19 +136,20 @@ char *net_get(const char *url, const char *referer, long *status, size_t *len, c
     return net_get2(url, referer, NULL, status, len, err, errlen);
 }
 
-char *net_get2(const char *url, const char *referer, const char *origin, long *status, size_t *len, char *err, size_t errlen)
+static char *fetch(CURL *e, int image, const char *url, const char *referer, const char *origin,
+                   long *status, size_t *len, char *err, size_t errlen, long timeout_ms,
+                   char *final_url, size_t final_cap)
 {
-    CURL *e = curl_easy_init();
     struct curl_slist *hl = NULL;
     buf_t b = { 0 };
     char eb[CURL_ERROR_SIZE] = "";
     *status = 0;
     if (err && errlen) err[0] = 0;
     if (!e) { if (err) snprintf(err, errlen, "curl init failed"); return NULL; }
-    pb_curl_prepare(e);
+    prepare(e, !image);
     curl_easy_setopt(e, CURLOPT_URL, url);
     curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(e, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &b);
     curl_easy_setopt(e, CURLOPT_ERRORBUFFER, eb);
@@ -139,7 +162,20 @@ char *net_get2(const char *url, const char *referer, const char *origin, long *s
     }
     CURLcode rc = curl_easy_perform(e);
     curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, status);
-    curl_easy_cleanup(e);
+    if (final_url && final_cap) {
+        char *effective = NULL;
+        curl_easy_getinfo(e, CURLINFO_EFFECTIVE_URL, &effective);
+        snprintf(final_url, final_cap, "%s", effective ? effective : "");
+    }
+#ifdef __3DS__
+    extern int tls_count_image_connections;
+    if (tls_count_image_connections) {
+        long count = -1;
+        curl_easy_getinfo(e, CURLINFO_NUM_CONNECTS, &count);
+        app_log("cover new connections=%ld", count);
+    }
+#endif
+    curl_easy_reset(e); /* detach stack buffers and headers, keep the private connection cache */
     curl_slist_free_all(hl);
     if (rc != CURLE_OK) {
         if (err) snprintf(err, errlen, "%s", eb[0] ? eb : curl_easy_strerror(rc));
@@ -147,7 +183,38 @@ char *net_get2(const char *url, const char *referer, const char *origin, long *s
         free(b.p);
         return NULL;
     }
-    if (!b.p) { b.p = malloc(1); b.p[0] = 0; }
+    if (!b.p) b.p = calloc(1, 1);
     if (len) *len = b.n;
     return b.p;
+}
+
+char *net_get2_final_on(CURL *worker, const char *url, const char *referer, const char *origin,
+                        long *status, size_t *len, char *err, size_t errlen,
+                        long timeout_ms, char *final_url, size_t final_cap)
+{
+    if (final_url && final_cap) final_url[0] = 0;
+    return fetch(worker, 0, url, referer, origin, status, len, err, errlen,
+                 timeout_ms, final_url, final_cap);
+}
+
+char *net_get2_final(const char *url, const char *referer, const char *origin,
+                     long *status, size_t *len, char *err, size_t errlen,
+                     long timeout_ms, char *final_url, size_t final_cap)
+{
+    CURL *e = curl_easy_init();
+    char *body = net_get2_final_on(e, url, referer, origin, status, len, err, errlen,
+                                   timeout_ms, final_url, final_cap);
+    if (e) curl_easy_cleanup(e);
+    return body;
+}
+
+char *net_get2(const char *url, const char *referer, const char *origin,
+               long *status, size_t *len, char *err, size_t errlen)
+{
+    return net_get2_final(url, referer, origin, status, len, err, errlen, 30000L, NULL, 0);
+}
+
+char *net_image_get(CURL *worker, const char *url, long *status, size_t *len, char *err, size_t errlen)
+{
+    return fetch(worker, 1, url, NULL, NULL, status, len, err, errlen, 30000L, NULL, 0);
 }

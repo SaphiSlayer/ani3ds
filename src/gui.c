@@ -54,6 +54,7 @@ int g_gui;
 #define EP_H 26
 #define EP_COLS 6
 #define EP_RANGE 100
+#define EP_LARGE_RANGE 20
 
 static u64 now_ms(void) { return osGetTime(); }
 
@@ -90,7 +91,7 @@ static void scr_show(scr_t *s, float a, float b, float view)
 
 /* ------------------------------------------------------------ touch targets of the last frame */
 enum { H_NONE, H_TAB, H_CARD, H_RETRY, H_SBAR, H_RES, H_HIST, H_HDEL, H_SET, H_BACK, H_PLAY, H_MODE, H_EP,
-       H_RANGE, H_YES, H_NO, H_PANEL };
+       H_RANGE, H_YES, H_NO, H_PANEL, H_SUBSCAN };
 typedef struct { short x, y, w, h, id; int a; } hit_t;
 static hit_t g_hits[220];
 static int g_nhits;
@@ -136,7 +137,7 @@ static void modal(int kind, int arg, const char *text)
 }
 
 /* ------------------------------------------------------------ page loads on worker threads */
-enum { J_HOME, J_SEARCH, J_SHOW, J_COVERS, J_INFO };
+enum { J_HOME, J_SEARCH, J_SHOW, J_COVERS, J_INFO, J_SUBSCAN };
 typedef struct {
     int type;
     volatile int done;
@@ -152,11 +153,19 @@ typedef struct {
     home_t home;
     struct cv { char al[16]; char title[200]; char cover[160]; } *cv;   /* J_COVERS */
     int ncv;
+    subtitle_language_t *found_langs;
+    int nfound;
+    char (*scan_ep)[16];       /* episode numbers copied before the worker starts */
+    signed char *scan_result;  /* -1 unknown, 0 absent, 1 available, 2 previously watched */
+    int scan_count, scan_start;
+    volatile int scan_progress, cancel;
+    char language[32];
     Thread th;
 } job_t;
 #define NJOBS 6
 static job_t *g_jobs[NJOBS];
-static job_t *g_jhome, *g_jsearch, *g_jshow, *g_jcovers, *g_jinfo;   /* the ones whose result is still wanted */
+static CURL *g_info_curl; /* only one completed-and-joined J_INFO worker uses this at a time */
+static job_t *g_jhome, *g_jsearch, *g_jshow, *g_jcovers, *g_jinfo, *g_jscan;   /* the ones whose result is still wanted */
 
 static void job_main(void *arg)
 {
@@ -171,7 +180,7 @@ static void job_main(void *arg)
         break;
     case J_SHOW:
     case J_INFO:
-        j->neps = j->a.id[0] ? ani_show(j->a.id, &j->a, &j->eps, j->err, sizeof j->err) : -1;
+        j->neps = j->a.id[0] ? ani_show_on(j->type == J_INFO ? g_info_curl : NULL, j->a.id, &j->a, &j->eps, j->err, sizeof j->err) : -1;
         if (j->neps <= 0 && j->a.al[0]) {
             /* like ani-cli's history: the miruro id may have changed, the AniList id has not */
             anime_t *r;
@@ -182,7 +191,7 @@ static void job_main(void *arg)
                     j->a = r[i];
                     free(j->eps);
                     j->eps = NULL;
-                    j->neps = ani_show(j->a.id, &j->a, &j->eps, j->err, sizeof j->err);
+                    j->neps = ani_show_on(j->type == J_INFO ? g_info_curl : NULL, j->a.id, &j->a, &j->eps, j->err, sizeof j->err);
                     break;
                 }
             if (n > 0) free(r);
@@ -190,6 +199,29 @@ static void job_main(void *arg)
         j->rc = j->neps > 0 ? 0 : -1;
         if (j->rc && !j->err[0]) snprintf(j->err, sizeof j->err, "no episodes found");
         break;
+    case J_SUBSCAN: {
+        CURL *worker = curl_easy_init();
+        if (!worker) { j->rc = -1; snprintf(j->err, sizeof j->err, "cannot start subtitle scan"); break; }
+        int requested = 0;
+        for (int i = 0; i < j->scan_count && !j->cancel; i++) {
+            if (j->scan_result[i] < 0) {
+                if (requested) {
+                    for (int tick = 0; tick < 6 && !j->cancel; ++tick)
+                        svcSleepThread(100000000LL);
+                    if (j->cancel) break;
+                }
+                requested = 1;
+                j->scan_result[i] = ani_episode_subtitle(worker, j->a.id, j->scan_ep[i], j->language,
+                                                         j->found_langs, &j->nfound, SUB_LANGUAGE_MAX);
+                if (j->scan_result[i] == -3) { j->scan_progress = j->scan_count; break; }
+            }
+            __sync_synchronize();
+            j->scan_progress = i + 1;
+        }
+        curl_easy_cleanup(worker);
+        j->rc = 0;
+        break;
+    }
     case J_COVERS:   /* history entries from before 0.3: find their covers by title + AniList id */
         for (int i = 0; i < j->ncv; i++) {
             anime_t *r;
@@ -234,6 +266,9 @@ static void job_free(job_t *j)
     free(j->eps);
     free(j->res);
     free(j->cv);
+    free(j->scan_ep);
+    free(j->scan_result);
+    free(j->found_langs);
     ani_home_free(&j->home);
     free(j);
 }
@@ -271,7 +306,17 @@ static int g_hsel;
 static scr_t g_hist_sy;
 
 /* settings tab */
-enum { ST_MODE, ST_SUBS, ST_MAXQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
+enum { ST_MODE, ST_SUBS, ST_LANG, ST_MAXQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
+static int language_index(void)
+{
+    for (int i = 0; i < g_nsite_langs; i++)
+        if (!strcasecmp(g_sub_lang, g_site_langs[i].lang)) return i;
+    return 0;
+}
+static const char *language_name(void)
+{
+    return g_site_langs[language_index()].label;
+}
 static int g_ssel;
 
 /* the anime page */
@@ -279,6 +324,27 @@ static int g_in_show, g_show_st;   /* 1 loading, 2 loaded, -1 failed */
 static char g_show_err[200];
 static int g_esel, g_erange, g_panel, g_open_ep, g_last_idx = -1;
 static scr_t g_ep_sy;
+static signed char *g_subscan;
+static int g_scan_progress, g_scan_start, g_scan_count;
+
+static int ep_page_size(void) { return g_neps > 100 ? EP_LARGE_RANGE : EP_RANGE; }
+
+static int scan_value(int i)
+{
+    if (g_jscan && i >= g_jscan->scan_start && i - g_jscan->scan_start < g_jscan->scan_progress)
+        return g_jscan->scan_result[i - g_jscan->scan_start];
+    if (g_subscan && i >= g_scan_start && i - g_scan_start < g_scan_progress)
+        return g_subscan[i - g_scan_start];
+    return -1;
+}
+
+static void scan_clear(void)
+{
+    if (g_jscan) { g_jscan->cancel = 1; g_jscan = NULL; }
+    free(g_subscan);
+    g_subscan = NULL;
+    g_scan_progress = g_scan_count = 0;
+}
 
 static const char *g_busy;         /* gui_busy: status while play_episode works */
 
@@ -558,8 +624,9 @@ static void ep_select(int i, int by_user)
     if (i < 0) i = 0;
     if (i >= g_neps) i = g_neps - 1;
     g_esel = i;
-    int r = i / EP_RANGE * EP_RANGE;
-    if (r != g_erange) { g_erange = r; g_ep_sy.t = g_ep_sy.v = 0; }
+    int page_size = ep_page_size();
+    int r = i / page_size * page_size;
+    if (r != g_erange) { scan_clear(); g_erange = r; g_ep_sy.t = g_ep_sy.v = 0; }
     scr_show(&g_ep_sy, ep_row_y(i) - 4, ep_row_y(i) + EP_H + 9, EP_VIEW);
     if (by_user) g_panel = 1;
     g_dirty = 1;
@@ -572,6 +639,7 @@ static void show_open(const anime_t *a)
     info_t *in = info_find(a);
     g_show = in && in->ok ? in->a : *a;   /* the details while the episodes load */
     g_show.latest = a->latest;
+    scan_clear();
     free(g_eps);
     g_eps = NULL;
     g_neps = 0;
@@ -601,6 +669,7 @@ static void show_open(const anime_t *a)
 static void show_loaded(const anime_t *a, episode_t *eps, int n)
 {
     g_show = *a;
+    scan_clear();
     free(g_eps);
     g_eps = eps;
     g_neps = n;
@@ -629,6 +698,7 @@ static void show_done(job_t *j)
 
 static void show_close(void)
 {
+    scan_clear();
     g_in_show = 0;
     g_jshow = NULL;   /* a load still running is thrown away */
     g_dirty = 1;
@@ -669,9 +739,43 @@ static void legacy_fix(const anime_t *a)
     build_shelves();
 }
 
+static void scan_start(void)
+{
+    if (g_show_st != 2 || g_neps < 1) return;
+    if (g_jscan) { toast("Subtitle scan is already running", 0); return; }
+    int retry = 0;
+    for (int k = 0; g_subscan && k < g_scan_count; ++k)
+        if (g_subscan[k] < 0) retry = 1;
+    job_t *j = job_new(J_SUBSCAN);
+    if (!j) { toast("Busy, try the subtitle scan again", 1); return; }
+    int page_size = ep_page_size();
+    int page_count = g_neps - g_erange < page_size ? g_neps - g_erange : page_size;
+    j->scan_ep = calloc((size_t)page_count, sizeof *j->scan_ep);
+    j->scan_result = malloc((size_t)page_count * sizeof *j->scan_result);
+    j->found_langs = calloc(SUB_LANGUAGE_MAX, sizeof *j->found_langs);
+    if (!j->scan_ep || !j->scan_result || !j->found_langs) {
+        j->done = 1;
+        toast("Not enough memory to scan subtitles", 1);
+        return;
+    }
+    j->a = g_show;
+    j->scan_start = g_scan_start = g_erange;
+    j->scan_count = g_scan_count = page_count;
+    snprintf(j->language, sizeof j->language, "%s", g_sub_lang);
+    for (int i = 0; i < page_count; i++) {
+        snprintf(j->scan_ep[i], sizeof j->scan_ep[i], "%s", g_eps[g_erange + i].num);
+        j->scan_result[i] = g_erange + i < g_last_idx ? 2 : retry ? g_subscan[i] : -1;
+    }
+    free(g_subscan); g_subscan = NULL; g_scan_progress = 0;
+    g_jscan = j;
+    job_go(j);
+    g_dirty = 1;
+}
+
 static void play_selected(void)
 {
     if (g_show_st != 2 || g_esel >= g_neps) return;
+    if (g_jscan) scan_clear();  /* discard partial results and release bandwidth for playback */
     char msg[256] = "";
     int ei = g_esel, r;
     for (;;) {
@@ -694,6 +798,11 @@ static void set_change(int i, int v)   /* v: option 0 / 1, or -1 / +1 for the si
     switch (i) {
     case ST_MODE: strcpy(g_mode, v == 2 ? (strcmp(g_mode, "sub") ? "sub" : "dub") : v ? "dub" : "sub"); break;
     case ST_SUBS: g_subs_on = v == 2 ? !g_subs_on : !v; break;
+    case ST_LANG: {
+        int next = (language_index() + (v < 0 ? g_nsite_langs - 1 : 1)) % g_nsite_langs;
+        snprintf(g_sub_lang, sizeof g_sub_lang, "%s", g_site_langs[next].lang);
+        break;
+    }
     case ST_MAXQ: g_maxq = v == 2 ? (g_maxq == 480 ? 720 : 480) : v ? 720 : 480; break;
     case ST_WIDE: g_wide = v == 2 ? !g_wide : v; gx_set_wide(g_wide); break;
     case ST_SUBSIZE:
@@ -775,20 +884,26 @@ static float chips(const anime_t *a, float x, float y)
     return x - x0;
 }
 
-/* top screen background: the show's backdrop, else its cover blown up and darkened */
+/* Keep the artwork visible under a light scrim, as on Hana3DS. */
 static void backdrop(const anime_t *a)
 {
     float al = 1;
     const C2D_Image *bg = a && a->backdrop[0] ? img_get(a->backdrop, IMG_BACKDROP, &al) : NULL;
-    if (bg) gx_image_fill(bg, 0, 0, TOP_W, SCR_H, al, 0.45f);
+    if (bg) gx_image_fill(bg, 0, 0, TOP_W, SCR_H, al, 0.04f);
     else {
-        const C2D_Image *cv = a && a->cover[0] ? img_get(a->cover, IMG_COVER, &al) : NULL;
-        if (cv) gx_image_fill(cv, -20, -40, TOP_W + 40, SCR_H + 80, al * 0.9f, 0.72f);
-        else if (a && a->color) gx_vgrad(0, 0, TOP_W, SCR_H, RGBA(a->color & 0xFFFFFF, 70), RGB(C_BG));
+        float hi_alpha = 1;
+        /* The full-size cover is only requested on the series page. Home keeps its fast small covers. */
+        const C2D_Image *hi = g_in_show && a && a->cover[0] ?
+                              img_get(a->cover, IMG_COVER_BG, &hi_alpha) : NULL;
+        const C2D_Image *cv = (!hi || hi_alpha < 1) && a && a->cover[0] ?
+                              img_get(a->cover, IMG_COVER, &al) : NULL;
+        if (cv) gx_image_fill(cv, 0, 0, TOP_W, SCR_H, al, 0.08f);
+        if (hi) gx_image_fill(hi, 0, 0, TOP_W, SCR_H, hi_alpha, 0.08f);
+        else if (!cv && a && a->color)
+            gx_vgrad(0, 0, TOP_W, SCR_H, RGBA(a->color & 0xFFFFFF, 70), RGB(C_BG));
     }
-    /* darker where the text is, over the whole width (a shorter gradient left an edge) */
-    gx_hgrad(0, 0, TOP_W, SCR_H, RGBA(C_BG, 215), RGBA(C_BG, 70));
-    gx_vgrad(0, 100, TOP_W, 140, RGBA(C_BG, 0), RGBA(C_BG, 245));
+    gx_hgrad(0, 0, TOP_W, SCR_H, RGBA(C_BG, 50), RGBA(C_BG, 105));
+    gx_vgrad(0, 145, TOP_W, SCR_H - 145, RGBA(C_BG, 0), RGBA(C_BG, 175));
 }
 
 static void top_bar(const char *section)
@@ -819,14 +934,14 @@ static void top_entry(const anime_t *a, const char *section, const char *note)
     y += gx_text_wrap(tx, y, S_TITLE, RGB(C_TEXT), a->title, tw, 3) * gx_line_h(S_TITLE) + 3;
     char m[200];
     meta_line(a, m, sizeof m);
-    if (m[0]) { gx_text_wrap(tx, y, S_SMALL, RGB(C_SUB), m, tw, 2); y += gx_line_h(S_SMALL) * (gx_text_w(m, S_SMALL) > tw ? 2 : 1) + 4; }
+    if (m[0]) { gx_text_wrap(tx, y, S_SMALL, RGB(0xe0e0e8), m, tw, 2); y += gx_line_h(S_SMALL) * (gx_text_w(m, S_SMALL) > tw ? 2 : 1) + 4; }
     if (chips(a, tx, y) > 0) y += gx_line_h(S_TINY) + 8;
-    if (a->genres[0]) { gx_text_fit(tx, y, S_SMALL, RGB(C_DIM), a->genres, tw); y += gx_line_h(S_SMALL) + 2; }
+    if (a->genres[0]) { gx_text_fit(tx, y, S_SMALL, RGB(0xc8c8d2), a->genres, tw); y += gx_line_h(S_SMALL) + 2; }
     if (note && *note) { gx_text_fit(tx, y, S_BODY, RGB(C_ACC), note, tw); y += gx_line_h(S_BODY); }
     float sy = cy + ch + 10;
     if (y > sy) sy = y + 2;
     int lines = (int)((SCR_H - 4 - sy) / gx_line_h(S_SMALL));
-    if (a->desc[0] && lines > 0) gx_text_wrap(14, sy, S_SMALL, RGB(C_SUB), a->desc, TOP_W - 28, lines);
+    if (a->desc[0] && lines > 0) gx_text_wrap(14, sy, S_SMALL, RGB(0xe0e0e8), a->desc, TOP_W - 28, lines);
 }
 
 static void top_empty(const char *section, const char *l1, const char *l2)
@@ -848,12 +963,13 @@ static void top_settings(void)
     gx_text(16, y, S_SMALL, RGB(C_SUB), "ani-cli for the New 3DS \xc2\xb7 source: miruro.cx \xc2\xb7 GPL-3.0");
     y += gx_line_h(S_SMALL) + 10;
     static const char *const help[] = {
-        "Browsing", "D-pad / Circle Pad move, A open, B back, L / R tabs, X search",
-        "", "Y: refresh (Home), remove (History); SELECT: classic interface",
-        "", "Touch: tap to select, tap again to open, drag to scroll",
-        "Anime page", "A play the selected episode, Y overview / episode, L / R +100 episodes",
-        "Playback", "A pause, B stop, Left / Right 10 s, L / R 1 min, X next episode",
-        "", "Y subtitles, Up / Down subtitle size, START go to a minute, SELECT bottom screen off / on",
+        "Browsing", "A open, B back, L / R tabs, X search",
+        "", "Touch twice to open; drag to scroll. SELECT: classic interface",
+        "Anime page", "A play, Y details, X scan subtitles, L / R +100 episodes",
+        "", "X checks unwatched episodes. Green has your language; red lacks it.",
+        "", "Current/unfinished episodes are checked. Change language, then scan again.",
+        "Playback", "A pause, B stop, Left / Right 10 s, L / R 1 min, X next",
+        "", "Y subtitles, Up / Down size, START seek, SELECT lower screen",
     };
     for (size_t i = 0; i < sizeof help / sizeof *help; i += 2) {
         if (help[i][0]) { y += 4; gx_text(16, y, S_SMALL, RGB(C_ACC), help[i]); }
@@ -873,13 +989,13 @@ static void top_show(void)
     y += gx_text_wrap(tx, y, S_TITLE, RGB(C_TEXT), a->title, tw, 2) * gx_line_h(S_TITLE) + 2;
     char m[200];
     meta_line(a, m, sizeof m);
-    if (m[0]) { gx_text_fit(tx, y, S_SMALL, RGB(C_SUB), m, tw); y += gx_line_h(S_SMALL) + 4; }
+    if (m[0]) { gx_text_fit(tx, y, S_SMALL, RGB(0xe0e0e8), m, tw); y += gx_line_h(S_SMALL) + 4; }
     if (chips(a, tx, y) > 0) y += gx_line_h(S_TINY) + 8;
-    if (a->genres[0]) { gx_text_fit(tx, y, S_SMALL, RGB(C_DIM), a->genres, tw); y += gx_line_h(S_SMALL); }
+    if (a->genres[0]) { gx_text_fit(tx, y, S_SMALL, RGB(0xc8c8d2), a->genres, tw); y += gx_line_h(S_SMALL); }
     if (a->next_ep > 0 && a->next_at[0]) {
         char n[64];
         snprintf(n, sizeof n, "Episode %d airs %s", a->next_ep, a->next_at);
-        gx_text_fit(tx, y, S_SMALL, RGB(C_DIM), n, tw);
+        gx_text_fit(tx, y, S_SMALL, RGB(0xc8c8d2), n, tw);
     }
 
     float py = cy + ch + 8;   /* panel: tabs */
@@ -890,14 +1006,28 @@ static void top_show(void)
     gx_text(14, py, S_BODY, RGB(g_panel ? C_DIM : C_TEXT), "Overview");
     gx_text(30 + w0, py, S_BODY, RGB(g_panel ? C_TEXT : C_DIM), etab);
     gx_rect(g_panel ? 30 + w0 : 14, py + gx_line_h(S_BODY) + 1, g_panel ? w1 : w0, 2, RGB(C_ACC));
-    gx_text_r(TOP_W - 12, py + 2, S_TINY, RGB(C_DIM), "Y switch");
+    char scan_label[64];
+    if (g_jscan) snprintf(scan_label, sizeof scan_label, "%s %d/%d", g_jscan->language, g_scan_progress, g_scan_count);
+    else if (g_subscan && g_scan_progress < g_scan_count)
+        snprintf(scan_label, sizeof scan_label, "%s %d/%d", g_sub_lang, g_scan_progress, g_scan_count);
+    else if (g_subscan) {
+        int unknown = 0;
+        for (int k = 0; k < g_scan_count; ++k) unknown += g_subscan[k] < 0;
+        int limited = 0;
+        for (int k = 0; k < g_scan_count; ++k) limited |= g_subscan[k] == -3;
+        if (limited) snprintf(scan_label, sizeof scan_label, "Site limit - X retry later");
+        else if (unknown) snprintf(scan_label, sizeof scan_label, "%d unknown - X retry", unknown);
+        else snprintf(scan_label, sizeof scan_label, "%s checked", g_sub_lang);
+    }
+    else snprintf(scan_label, sizeof scan_label, "X scan subs");
+    gx_text_r(TOP_W - 12, py + 2, S_TINY, RGB(0xc8c8d2), scan_label);
     float y2 = py + gx_line_h(S_BODY) + 7;
 
     if (g_show_st == 1) { spinner(TOP_W / 2, y2 + 30, 10, C_ACC); return; }
     if (g_show_st < 0) { gx_text_wrap(14, y2, S_BODY, RGB(C_RED), g_show_err, TOP_W - 28, 3); return; }
     if (!g_panel || !e) {
         int lines = (int)((SCR_H - 3 - y2) / gx_line_h(S_SMALL));
-        gx_text_wrap(14, y2, S_SMALL, RGB(C_SUB), a->desc[0] ? a->desc : "No synopsis.", TOP_W - 28, lines);
+        gx_text_wrap(14, y2, S_SMALL, RGB(0xe0e0e8), a->desc[0] ? a->desc : "No synopsis.", TOP_W - 28, lines);
         return;
     }
     float ex = 14;
@@ -920,7 +1050,7 @@ static void top_show(void)
     if (info[0]) { gx_text_fit(ex, ey, S_TINY, RGB(e->filler ? C_ORANGE : C_DIM), info, ew); ey += gx_line_h(S_TINY) + 2; }
     float dy = ey;
     int lines = (int)((SCR_H - 3 - dy) / gx_line_h(S_TINY));
-    if (e->desc && e->desc[0] && lines > 0) gx_text_wrap(ex, dy, S_TINY, RGB(C_SUB), e->desc, ew, lines);
+    if (e->desc && e->desc[0] && lines > 0) gx_text_wrap(ex, dy, S_TINY, RGB(0xe0e0e8), e->desc, ew, lines);
 }
 
 /* ------------------------------------------------------------ bottom screen */
@@ -1058,9 +1188,9 @@ static void seg2(float x, float y, float w, const char *a, const char *b, int fi
 static void bot_settings(void)
 {
     static const char *const names[ST_N] = {
-        "Audio", "Subtitles", "Max quality", "Top screen", "Subtitle size", "Cover pictures", "Interface",
+        "Audio", "Subtitles", "Subtitle language", "Max quality", "Top screen", "Subtitle size", "Cover pictures", "Interface",
     };
-    float y = TAB_H + 9, rh = 28;
+    float y = TAB_H + 8, rh = 25;
     for (int i = 0; i < ST_N; i++, y += rh) {
         int f = i == g_ssel;
         if (f) gx_rrect(4, y - 2, BOT_W - 8, rh - 1, 8, RGB(C_PANEL));
@@ -1069,6 +1199,15 @@ static void bot_settings(void)
         switch (i) {
         case ST_MODE: seg2(x, y, 62, "Sub", "Dub", !strcmp(g_mode, "sub"), i); break;
         case ST_SUBS: seg2(x, y, 62, "On", "Off", g_subs_on, i); break;
+        case ST_LANG:
+            gx_rrect(x, y, 124, 22, 11, RGB(C_PANEL2));
+            gx_text_c(x + 14, y + 2, S_BODY, RGB(C_TEXT), "-");
+            gx_text_fit(x + 38, y + 4, S_TINY, RGB(C_TEXT), language_name(), 48);
+            gx_text_c(x + 110, y + 2, S_BODY, RGB(C_TEXT), "+");
+            hit(x, y, 40, 22, H_SET, i << 4 | 2);
+            hit(x + 40, y, 44, 22, H_SET, i << 4 | 4);
+            hit(x + 84, y, 40, 22, H_SET, i << 4 | 3);
+            break;
         case ST_MAXQ: seg2(x, y, 62, "480p", "720p", g_maxq == 480, i); break;
         case ST_WIDE: seg2(x, y, 62, "400 px", "800 px", !g_wide, i); break;
         case ST_SUBSIZE: {
@@ -1096,17 +1235,21 @@ static void bot_show(void)
 {
     float top = 68, y0 = top + 2 - g_ep_sy.v;
     if (g_show_st == 2) {
-        int end = g_erange + EP_RANGE < g_neps ? g_erange + EP_RANGE : g_neps;
+        int end = g_erange + ep_page_size() < g_neps ? g_erange + ep_page_size() : g_neps;
         float m = (BOT_W - EP_COLS * EP_W - (EP_COLS - 1) * 5) / 2.0f;
         for (int i = g_erange; i < end; i++) {
             float x = m + ((i - g_erange) % EP_COLS) * (EP_W + 5), y = y0 + ep_row_y(i);
             if (y > SCR_H || y + EP_H < top) continue;
             const episode_t *e = &g_eps[i];
             int sel = i == g_esel, seen = g_last_idx >= 0 && i <= g_last_idx;
-            u32 bg = sel ? RGB(C_ACC) : seen ? RGB(0x1d1b2e) : RGB(C_PANEL);
+            int availability = scan_value(i);
+            u32 bg = g_subscan && availability < 0 ? RGB(sel ? 0x99701f : 0x644917) : availability == 0 ? RGB(sel ? 0x9b344b : 0x682b3b) :
+                     availability == 1 ? RGB(sel ? 0x278e68 : 0x225d49) :
+                     sel ? RGB(C_ACC) : seen ? RGB(0x1d1b2e) : RGB(C_PANEL);
             gx_rrect(x, y, EP_W, EP_H, 6, bg);
             if (i == g_last_idx && !sel) gx_frame_rr(x, y, EP_W, EP_H, 6, 1.5f, RGB(C_ACC));
-            u32 fg = sel ? RGB(C_TEXT) : e->filler ? RGB(C_ORANGE) : seen ? RGB(C_DIM) : RGB(C_TEXT);
+            u32 fg = availability == 0 || availability == 1 ? RGB(C_TEXT) :
+                     sel ? RGB(C_TEXT) : e->filler ? RGB(C_ORANGE) : seen ? RGB(C_DIM) : RGB(C_TEXT);
             gx_text_c(x + EP_W / 2, y + 5, S_SMALL, fg, e->num);
             hit(x, y, EP_W, EP_H, H_EP, i);
         }
@@ -1126,7 +1269,10 @@ static void bot_show(void)
     gx_circle(17, 15, 11, RGB(C_PANEL2));
     gx_tri(13, 15, 20, 9, 20, 21, RGB(C_TEXT));
     hit(0, 0, 40, 30, H_BACK, 0);
-    gx_text_fit(36, 7, S_BODY, RGB(C_TEXT), g_show.title, BOT_W - 36 - 92);
+    gx_text_fit(36, 7, S_BODY, RGB(C_TEXT), g_show.title, BOT_W - 36 - 130);
+    gx_rrect(BOT_W - 130, 5, 40, 20, 8, RGB(C_PANEL2));
+    gx_text_c(BOT_W - 110, 8, S_TINY, RGB(C_TEXT), "SCAN");
+    hit(BOT_W - 130, 0, 40, 30, H_SUBSCAN, 0);
     int dub = !strcmp(g_mode, "dub");
     float sx = BOT_W - 86;
     gx_rrect(sx, 5, 80, 20, 10, RGB(C_PANEL2));
@@ -1144,9 +1290,9 @@ static void bot_show(void)
         gx_tri(22, 42, 22, 56, 33, 49, RGB(C_TEXT));
         gx_text(38, 41, S_BODY, RGB(C_TEXT), t);
         hit(10, 36, pw, 26, H_PLAY, 0);
-        if (g_neps > EP_RANGE) {   /* 1-100, 101-200 ... */
+        if (g_neps > ep_page_size()) {
             char r[32];
-            int end = g_erange + EP_RANGE < g_neps ? g_erange + EP_RANGE : g_neps;
+            int end = g_erange + ep_page_size() < g_neps ? g_erange + ep_page_size() : g_neps;
             snprintf(r, sizeof r, "%s\xe2\x80\x93%s", g_eps[g_erange].num, g_eps[end - 1].num);
             float rw = 112, rx = BOT_W - 10 - rw;
             gx_rrect(rx, 36, rw, 26, 13, RGB(C_PANEL2));
@@ -1278,7 +1424,13 @@ static int job_poll(void)
     int changed = 0;
     for (int i = 0; i < NJOBS; i++) {
         job_t *j = g_jobs[i];
-        if (!j || !j->done) continue;
+        if (!j) continue;
+        if (j == g_jscan && j->scan_progress != g_scan_progress) {
+            __sync_synchronize();
+            g_scan_progress = j->scan_progress;
+            changed = 1;
+        }
+        if (!j->done) continue;
         if (j->th) { threadJoin(j->th, U64_MAX); threadFree(j->th); }
         g_jobs[i] = NULL;
         if (j == g_jhome) { g_jhome = NULL; home_done(j); changed = 1; }
@@ -1290,6 +1442,20 @@ static int job_poll(void)
             info_put(&j->a, j->rc ? NULL : j->eps, j->neps, ok);   /* tried even when it failed: not again */
             if (!j->rc) j->eps = NULL;
             if (ok && learn_covers(&j->a, 1)) build_shelves();
+            changed = 1;
+        }
+        else if (j == g_jscan) {
+            g_jscan = NULL;
+            free(g_subscan);
+            g_subscan = NULL;
+            g_scan_progress = j->scan_progress;
+            if (j->rc || j->cancel || j->scan_progress < j->scan_count) {
+                g_scan_progress = g_scan_count = 0;
+                if (j->rc) toast(j->err[0] ? j->err : "Subtitle scan failed", 1);
+            } else {
+                g_subscan = j->scan_result;
+                j->scan_result = NULL;
+            }
             changed = 1;
         }
         else if (j == g_jcovers) {
@@ -1325,7 +1491,7 @@ static float hist_max(void) { return 12 + g_nhist * HROW_H - (SCR_H - TAB_H - 1)
 static float ep_max(void)
 {
     int n = g_neps - g_erange;
-    if (n > EP_RANGE) n = EP_RANGE;
+    if (n > ep_page_size()) n = ep_page_size();
     return ((n + EP_COLS - 1) / EP_COLS) * (EP_H + 5) + 8 - EP_VIEW;
 }
 
@@ -1404,13 +1570,14 @@ static void tap(int x, int y)
     }
     case H_BACK: show_close(); break;
     case H_PLAY: play_selected(); break;
+    case H_SUBSCAN: scan_start(); break;
     case H_MODE:
         if (a == 1 && !g_show.dub && strcmp(g_mode, "dub")) { toast("No dub listed for this show", 1); break; }
         set_change(ST_MODE, a);
         break;
     case H_EP: if (g_esel == a) { play_selected(); } else ep_select(a, 1); break;
     case H_RANGE: {
-        int r = g_erange + a * EP_RANGE;
+        int r = g_erange + a * ep_page_size();
         if (r >= 0 && r < g_neps) ep_select(r, 1);
         break;
     }
@@ -1513,7 +1680,7 @@ static void keys_settings(u32 k)
 {
     if ((k & KEY_DOWN) && g_ssel + 1 < ST_N) g_ssel++;
     if ((k & KEY_UP) && g_ssel > 0) g_ssel--;
-    if (g_ssel == ST_SUBSIZE) {
+    if (g_ssel == ST_SUBSIZE || g_ssel == ST_LANG) {
         if (k & KEY_LEFT) set_change(g_ssel, -1);
         if (k & KEY_RIGHT) set_change(g_ssel, 1);
         if (k & KEY_A) set_change(g_ssel, 2);
@@ -1533,11 +1700,12 @@ static void keys_show(u32 k)
     if (k & KEY_LEFT) e--;
     if (k & KEY_DOWN) e += EP_COLS;
     if (k & KEY_UP) e -= EP_COLS;
-    if (k & KEY_R) e = g_erange + EP_RANGE < g_neps ? g_erange + EP_RANGE : e;
-    if (k & KEY_L) e = g_erange >= EP_RANGE ? g_erange - EP_RANGE : e;
+    if (k & KEY_R) e = g_erange + ep_page_size() < g_neps ? g_erange + ep_page_size() : e;
+    if (k & KEY_L) e = g_erange >= ep_page_size() ? g_erange - ep_page_size() : e;
     if (e != g_esel && e >= 0 && e < g_neps) ep_select(e, 1);
     if (k & KEY_Y) { g_panel = !g_panel; g_dirty = 1; }
-    if (k & KEY_A) play_selected();
+    if (k & KEY_X) scan_start();
+    else if (k & KEY_A) play_selected();
 }
 
 static void keys(u32 kd, u32 kh)
@@ -1551,8 +1719,8 @@ static void keys(u32 kd, u32 kh)
         return;
     }
     if (k & KEY_SELECT) { set_change(ST_UI, 2); return; }   /* classic interface */
-    if (k & KEY_X) { ask_search(); return; }
     if (g_in_show) { keys_show(k); return; }
+    if (k & KEY_X) { ask_search(); return; }
     if (k & KEY_L) g_tab = (g_tab + TAB_N - 1) % TAB_N;
     if (k & KEY_R) g_tab = (g_tab + 1) % TAB_N;
     if (k & KEY_START) { modal(M_EXIT, 0, "Leave ani3ds?"); return; }
@@ -1584,6 +1752,8 @@ static void info_tick(void)
     if (!g_focus_on || !same_show(&g_focus, a)) { g_focus = *a; g_focus_on = 1; g_focus_t = now_ms(); return; }
     if (g_jinfo || now_ms() - g_focus_t < 450) return;
     if ((a->genres[0] && a->desc[0]) || info_find(a)) return;   /* complete (spotlight), or done before */
+    if (!g_info_curl) g_info_curl = curl_easy_init();
+    if (!g_info_curl) return;
     job_t *j = job_new(J_INFO);
     if (!j) return;
     j->a = *a;
@@ -1611,10 +1781,11 @@ static int animate(void)
 void gui_suspend(void)
 {
     if (!g_gui) return;
+    C3D_FrameSync();      /* finish the last GPU frame before releasing its textures */
     info_drop_eps();
     img_drop_textures();
     img_trim(1u << 20);   /* the player buffers in the heap: keep only the newest 1 MB of downloads */
-    gspWaitForVBlank();   /* the last frame is drawn: its textures are free now */
+    gspWaitForVBlank();
     gspWaitForVBlank();
     gx_fini();
 }
@@ -1698,5 +1869,6 @@ int gui_stop(void)
             g_jobs[i] = NULL;
         } else left++;
     }
+    if (!left && g_info_curl) { curl_easy_cleanup(g_info_curl); g_info_curl = NULL; }
     return left + img_exit();
 }

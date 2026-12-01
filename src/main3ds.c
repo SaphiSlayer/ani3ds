@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <malloc.h>
 #include <sys/stat.h>
@@ -61,6 +62,28 @@ int g_neps;
 
 static subs_t g_subs;           /* current subtitle track */
 static char g_subs_url[1024];   /* ... and where it came from */
+char g_sub_lang[32] = "en";    /* the preferred language */
+/* Languages observed in the site's soft-subtitle tracks on the test console. */
+subtitle_language_t g_site_langs[SUB_LANGUAGE_MAX] = {
+    { "en", "English" }, { "pl", "Portuguese (Brazil)" },
+    { "ru", "Russian (Russia)" }, { "zh", "Chinese (Simplified)" },
+    { "ar", "Arabic (Saudi Arabia)" }, { "ge", "German (Germany)" },
+    { "es", "Spanish (Latin America)" }, { "fr", "French (France)" },
+    { "it", "Italian (Italy)" }, { "de", "German" },
+    { "pt", "Portuguese" }, { "id", "Indonesian" },
+    { "ma", "Malay" }, { "th", "Thai" },
+    { "vi", "Vietnamese" }, { "may", "Malay" }
+};
+int g_nsite_langs = 16;
+
+int observe_subtitle_language(const char *code, const char *label)
+{
+    (void)code;
+    (void)label;
+    return 0; /* scanning checks availability, never changes settings choices */
+}
+static char g_checkpoint_ep[16];
+static u64 g_last_checkpoint;
 static source_t *g_src;         /* servers of the current episode */
 static int g_nsrc;
 
@@ -304,8 +327,8 @@ void save_config(void)
 {
     FILE *f = fopen(DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
-            g_ui_text ? "text" : "gui", g_pics, vp_gain);
+    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\nsublang=%s\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
+            g_ui_text ? "text" : "gui", g_pics, vp_gain, g_sub_lang);
     fclose(f);
 }
 
@@ -318,6 +341,11 @@ static void load_config(void)
         if (!strncmp(l, "mode=dub", 8)) strcpy(g_mode, "dub");
         if (!strncmp(l, "mode=sub", 8)) strcpy(g_mode, "sub");
         if (!strncmp(l, "subs=", 5)) g_subs_on = atoi(l + 5) != 0;
+        if (!strncmp(l, "sublang=", 8)) {
+            l[strcspn(l, "\r\n")] = 0;
+            if (l[8] && strspn(l + 8, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == strlen(l + 8))
+                snprintf(g_sub_lang, sizeof g_sub_lang, "%s", l + 8);
+        }
         if (!strncmp(l, "maxq=", 5)) g_maxq = atoi(l + 5) >= 720 ? 720 : 480;
         if (!strncmp(l, "wide=", 5)) g_wide = atoi(l + 5) != 0;
         if (!strncmp(l, "subsize=", 8)) { overlay_set_size(atoi(l + 8)); g_subsize = overlay_size(); }
@@ -327,6 +355,10 @@ static void load_config(void)
         if (!strncmp(l, "vol=", 4)) { int v = atoi(l + 4); vp_gain = v < 25 ? 25 : v > 400 ? 400 : v; }
     }
     fclose(f);
+    int found = 0;
+    for (int i = 0; i < g_nsite_langs; i++)
+        if (!strcasecmp(g_sub_lang, g_site_langs[i].lang)) { found = 1; break; }
+    if (!found) strcpy(g_sub_lang, "en"); /* old hardcoded choices were not site-verified */
 }
 
 void load_history(void)
@@ -353,8 +385,7 @@ void load_history(void)
     fclose(f);
     /* the covers the graphical interface shows: an own file, so history.txt keeps its format */
     f = fopen(DIR "/covers.txt", "r");
-    if (!f) return;
-    while (fgets(l, sizeof l, f)) {
+    if (f) while (fgets(l, sizeof l, f)) {
         l[strcspn(l, "\r\n")] = 0;
         char *t = strchr(l, '\t');
         if (!t) continue;
@@ -362,7 +393,37 @@ void load_history(void)
         for (int i = 0; i < g_nhist; i++)
             if (!strcmp(g_hist[i].key, l)) snprintf(g_hist[i].cover, sizeof g_hist[i].cover, "%s", t);
     }
+    if (f) fclose(f);
+    f = fopen(DIR "/positions.txt", "r");
+    if (!f) f = fopen(DIR "/positions.bak", "r");
+    if (!f) return;
+    while (fgets(l, sizeof l, f)) {
+        char key[160], ep[16];
+        double pos;
+        if (sscanf(l, "%159[^\t]\t%15[^\t]\t%lf", key, ep, &pos) != 3 || pos < 0) continue;
+        for (int i = 0; i < g_nhist; i++)
+            if (!strcmp(g_hist[i].key, key) && !strcmp(g_hist[i].ep, ep)) {
+                g_hist[i].pos = pos;
+                break;
+            }
+    }
     fclose(f);
+}
+
+static void save_positions(void)
+{
+    FILE *f = fopen(DIR "/positions.tmp", "w");
+    if (!f) return;
+    for (int i = 0; i < g_nhist; i++)
+        if (g_hist[i].pos > 3)
+            fprintf(f, "%s\t%s\t%.0f\n", g_hist[i].key, g_hist[i].ep, g_hist[i].pos);
+    if (fclose(f) != 0) return;
+    remove(DIR "/positions.bak");
+    rename(DIR "/positions.txt", DIR "/positions.bak");
+    if (rename(DIR "/positions.tmp", DIR "/positions.txt") == 0)
+        remove(DIR "/positions.bak");
+    else
+        rename(DIR "/positions.bak", DIR "/positions.txt");
 }
 
 void save_history(void)
@@ -375,6 +436,7 @@ void save_history(void)
     if (!f) return;
     for (int i = 0; i < g_nhist; i++) if (g_hist[i].cover[0]) fprintf(f, "%s\t%s\n", g_hist[i].key, g_hist[i].cover);
     fclose(f);
+    save_positions();
 }
 
 void make_key(const anime_t *a, char *out, size_t cap)
@@ -417,6 +479,7 @@ static void history_update(const anime_t *a, const char *ep)
     snprintf(h.title, sizeof h.title, "%s", a->title);
     snprintf(h.ep, sizeof h.ep, "%s", ep);
     snprintf(h.cover, sizeof h.cover, "%s", a->cover[0] ? a->cover : i >= 0 ? g_hist[i].cover : "");
+    h.pos = i >= 0 && !strcmp(g_hist[i].ep, ep) ? g_hist[i].pos : 0;
     if (i < 0) { if (g_nhist < HIST_MAX) g_nhist++; i = g_nhist - 1; }
     memmove(&g_hist[1], &g_hist[0], i * sizeof h);
     g_hist[0] = h;
@@ -494,6 +557,17 @@ static u32 wait_keys(void)
 /* ------------------------------------------------------------ player glue */
 static double g_dur, g_pos;
 static int g_next_req;
+static void checkpoint(double pos, int done)
+{
+    int i = hist_find(&g_show);
+    if (i < 0 || strcmp(g_hist[i].ep, g_checkpoint_ep)) return;
+    if (done) pos = 0;
+    else if (pos <= 3 || (g_dur > 0 && pos >= g_dur - 15)) return;
+    g_hist[i].pos = pos;
+    save_positions();
+    g_last_checkpoint = osGetTime();
+}
+
 static volatile int g_playing, g_woke;   /* lid opened again while the player ran */
 static volatile int g_asleep;            /* lid closed while playing: the position is frozen */
 static double g_sleep_pos;               /* where the picture was when the lid closed */
@@ -557,7 +631,11 @@ static void vp_status_cb(const char *title, const vp_state *st)
     }
     int p = (int)st->pos, d = (int)st->dur;
     g_dur = st->dur;
-    if ((!st->buffering || st->pos > 0) && !g_asleep) g_pos = st->pos;
+    if ((!st->buffering || st->pos > 0) && !g_asleep && (st->pos > 0 || g_pos < 3)) {
+        g_pos = st->pos;
+        if (!st->buffering && st->pos > 3 &&
+            osGetTime() - g_last_checkpoint > 30000) checkpoint(g_pos, 0);
+    }
     consoleSelect(&setc);   /* status on the lower part, touch settings under it */
     printf("\x1b[1;1H\x1b[2K\x1b[33mframes/s  drawn %2d  new %2d  decoded %2d%s\x1b[0m",
            st->fps_drawn, st->fps_new, st->fps_dec, g_l2 ? "" : "  noL2");
@@ -687,18 +765,34 @@ int play_episode(int ei, char *msg, size_t msglen)
     g_subs_url[0] = 0;
     subs_free(&g_subs);
     overlay_reset();
-    double resume = 0;   /* > 0: continue there (after sleep, or on the next server after a failure) */
-    int fails = 0, drops = 0;
+    int old = hist_find(&g_show);
+    double resume = old >= 0 && !strcmp(g_hist[old].ep, e->num) ? g_hist[old].pos : 0;
+    if (resume > 3) logf_("saved position %d:%02d\n", (int)resume / 60, (int)resume % 60);
+    snprintf(g_checkpoint_ep, sizeof g_checkpoint_ep, "%s", e->num);
+    g_last_checkpoint = osGetTime();
+    int fails = 0, drops = 0, started = 0;
+    u64 startup_began = osGetTime();
     for (;;) {
         busy("finding servers");
-        free(g_src);
+        ani_sources_free(g_src, g_nsrc > 0 ? g_nsrc : 0);
         g_src = NULL;
+        g_nsrc = 0;
+        u64 source_start = osGetTime();
         g_nsrc = ani_sources(g_show.id, e->num, g_mode, &g_src, err, sizeof err);
+        app_log("startup source list %lums (%d listed)", (unsigned long)(osGetTime() - source_start), g_nsrc);
         if (g_nsrc <= 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
         logf_("%d servers\n", g_nsrc);
+        ani_select_subtitles(g_src, g_nsrc, g_sub_lang);
         for (;;) {
+            if (!started && osGetTime() - startup_began > 180000) {
+                snprintf(msg, msglen, "Playback startup timed out after trying %d sources", fails);
+                return -1;
+            }
             busy("checking streams");
+            u64 pick_start = osGetTime();
             int k = ani_pick(g_src, g_nsrc, g_maxq, err, sizeof err);
+            app_log("startup stream checks %lums (result %d)", (unsigned long)(osGetTime() - pick_start), k);
+            if (k == -2) { logf_("checking more listed servers\n"); continue; }
             if (k < 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
             source_t *s = &g_src[k];
             if (g_logf) {
@@ -717,14 +811,20 @@ int play_episode(int ei, char *msg, size_t msglen)
                     busy("loading subtitles");
                     long st = 0;
                     char *v = NULL;
+                    u64 subtitle_start = osGetTime();
+                    CURL *subtitle_client = curl_easy_init();
                     /* the subtitle host may only accept the Referer of another server of the same
                      * provider (bee: megaplay works, vidtube gets 403) */
                     for (int i = -1; i < g_nsrc && !(v && st == 200); i++) {
                         const source_t *h = i < 0 ? s : &g_src[i];
                         if (i >= 0 && (strcmp(h->provider, s->provider) || strcmp(h->subs, s->subs) || !strcmp(h->referer, s->referer))) continue;
                         free(v);
-                        v = net_get2(s->subs, h->referer, h->origin, &st, NULL, err, sizeof err);
+                        v = net_get2_final_on(subtitle_client, s->subs, h->referer, h->origin,
+                                               &st, NULL, err, sizeof err, 30000L, NULL, 0);
                     }
+                    if (subtitle_client) curl_easy_cleanup(subtitle_client);
+                    app_log("startup subtitle fetch %lums (HTTP %ld)",
+                            (unsigned long)(osGetTime() - subtitle_start), st);
                     if (v && st == 200) logf_("subtitles: %d lines\n", subs_parse(&g_subs, v));
                     else logf_("subtitles failed (%ld %s)\n", st, v ? "" : err);
                     free(v);
@@ -742,6 +842,8 @@ int play_episode(int ei, char *msg, size_t msglen)
             vp_wide = g_wide;
             vp_set_ui(&g_ui);
             vp_max_h = g_maxq;
+            vp_master_text = s->master;
+            vp_master_url = s->final_url[0] ? s->final_url : s->url;
             snprintf(vp_origin, sizeof vp_origin, "%s", s->origin);
             vp_start_at = resume;
             char perr[160];
@@ -749,7 +851,10 @@ int play_episode(int ei, char *msg, size_t msglen)
             g_playing = 1;
             int r = vp_play(s->url, s->referer, title, perr, sizeof perr);
             g_playing = 0;
+            if (g_pos > resume + 3) started = 1;
+            checkpoint(g_pos, 0);
             vp_start_at = 0;
+            vp_master_text = vp_master_url = NULL;
             if (g_gui) gui_resume();
             else consoleInit(GFX_TOP, &top);  /* the player owned the top screen */
             if (g_asleep) { g_woke = 1; g_pos = g_sleep_pos; }   /* stopped for sleep: continue where the lid closed */
@@ -789,10 +894,12 @@ int play_episode(int ei, char *msg, size_t msglen)
                 logf_("\x1b[31m%s\x1b[0m\n", perr);
                 if (g_pos > 10) resume = g_pos - 2;   /* it played for a while: continue on another server */
                 s->height = -3;
-                if (++fails < 4) continue;
+                if (++fails < g_nsrc && fails < 10 &&
+                    (started || osGetTime() - startup_began < 180000)) continue;
                 snprintf(msg, msglen, "Playback failed: %s", perr);
                 return -1;
             }
+            if (g_next_req || (g_dur > 0 && g_pos >= g_dur - 15)) checkpoint(0, 1);
             snprintf(msg, msglen, "Played episode %s", e->num);
             return g_next_req ? 1 : 0;
         }
@@ -1068,6 +1175,8 @@ static int home(void)
     }
 }
 
+int tls_check_run(void);
+
 int main(int argc, char **argv)
 {
     gfxInitDefault();
@@ -1076,10 +1185,14 @@ int main(int argc, char **argv)
     mkdir("sdmc:/3ds", 0777);
     mkdir(DIR, 0777);
     romfsInit();
-    g_logf = fopen(DIR "/log.txt", "w");
-    {   /* sdmc:/3ds/ani3ds/debug present -> verbose player log with full links in log.txt */
+    {   /* Diagnostics are opt-in. The debug marker enables log.txt for this launch. */
         FILE *f = fopen(DIR "/debug", "r");
-        if (f) { vp_debug = 1; fclose(f); }
+        if (f) {
+            fclose(f);
+            vp_debug = 1;
+            g_logf = fopen(DIR "/log.txt", "w");
+            app_log("ani3ds " VERSION " debug");
+        }
     }
     static aptHookCookie cpu_cookie;
     cpu_config();
@@ -1111,8 +1224,9 @@ int main(int argc, char **argv)
     if (net_init("romfs:/ca-bundle")) printf("\x1b[31mnetwork init failed\x1b[0m\n");
     printf("ready (%.1fs)\n", (osGetTime() - t0) / 1000.0);
     load_config();
+    int checked = tls_check_run();
 
-    for (;;) {   /* the graphical or the classic interface, switchable in either */
+    while (!checked) {   /* the graphical or the classic interface, switchable in either */
         int sw;
         if (g_ui_text) { consoles_init(); sw = home(); }
         else sw = gui_run();
@@ -1123,7 +1237,7 @@ int main(int argc, char **argv)
     int busy_threads = gui_stop();
 
     subs_free(&g_subs);
-    free(g_res); free(g_eps); free(g_src);
+    free(g_res); free(g_eps); ani_sources_free(g_src, g_nsrc > 0 ? g_nsrc : 0);
     logf_("exit: net\n");
     if (!busy_threads) net_exit();   /* a worker still in a download would use curl after cleanup */
     logf_("exit: ac\n");

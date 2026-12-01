@@ -14,11 +14,11 @@ ARCH      := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS    := -O2 -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEBUG -D_GNU_SOURCE \
              -I$(DEVKITPRO)/libctru/include -I$(DEVKITPRO)/portlibs/3ds/include -Isrc -Ivp -I$(FFMPEG)/include \
              -Wall -Wno-unused-parameter -Wno-format-truncation
-LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(OUT)/ani3ds.map \
+LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,--wrap=mbedtls_ssl_handshake -Wl,-Map,$(OUT)/ani3ds.map \
              -L$(DEVKITPRO)/portlibs/3ds/lib -L$(DEVKITPRO)/libctru/lib
 LIBS      := -L$(FFMPEG)/lib -lavformat -lavcodec -lswresample -lavutil -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lturbojpeg -lpng16 -lz -lcitro2d -lcitro3d -lctru -lm
 
-SRC       := src/main3ds.c src/gui.c src/gx.c src/img.c src/net.c src/js.c src/scrape.c src/subs.c src/overlay.c vp/vp.c vp/vp_net.c
+SRC       := src/main3ds.c src/tls_check.c src/gui.c src/gx.c src/img.c src/net.c src/js.c src/scrape.c src/subs.c src/overlay.c vp/vp.c vp/vp_net.c
 OBJ       := $(patsubst %.c,$(OUT)/%.o,$(notdir $(SRC)))
 vpath %.c src vp
 
@@ -52,6 +52,10 @@ linux-test:
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/t test/test_linux.c src/net.c src/js.c src/scrape.c src/subs.c -lcurl -lpthread
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/th test/test_home.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/ts test/test_search.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
+	gcc -O1 -g -Wall -o $(OUT)/net-retry-test test/test_net_retry.c
+	gcc -O1 -g -Wall -ffunction-sections -fdata-sections -Isrc -Wl,--gc-sections -o $(OUT)/source-pick-test test/test_source_pick.c src/scrape.c -lcurl
+	$(OUT)/net-retry-test
+	$(OUT)/source-pick-test
 
 clean:
 	rm -rf $(OUT)

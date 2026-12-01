@@ -15,6 +15,7 @@ int main(int argc, char **argv)
     int pick = argc > 2 ? atoi(argv[2]) : 0, epi = argc > 3 ? atoi(argv[3]) : 0;
     const char *mode = argc > 4 ? argv[4] : "sub";
     int maxq = argc > 5 ? atoi(argv[5]) : 720;
+    const char *language = argc > 6 ? argv[6] : "en";
     char err[256];
     net_log = lg;
     net_init(NULL);
@@ -35,7 +36,14 @@ int main(int argc, char **argv)
         printf("  [%d] %-4s %-5s %-24.24s hls %d ref %s origin %s subs %s\n", i, src[i].track, src[i].provider, src[i].server,
                src[i].hls, src[i].referer, src[i].origin, src[i].subs[0] ? "yes" : "-");
     if (ns <= 0) return 1;
+    ani_select_subtitles(src, ns, language);
+    subtitle_track_t languages[128];
+    int nlang = ani_subtitle_languages(src, ns, languages, 128);
+    printf("subtitle languages (%d):", nlang);
+    for (int i = 0; i < nlang; i++) printf(" %s(%s)", languages[i].lang, languages[i].label);
+    puts("");
     int k = ani_pick(src, ns, maxq, err, sizeof err);
+    while (k == -2) k = ani_pick(src, ns, maxq, err, sizeof err);
     for (int i = 0; i < ns; i++) if (src[i].height) printf("  probed [%d] %s/%s -> %d (%dw)\n", i, src[i].provider, src[i].server, src[i].height, src[i].width);
     printf("pick (max %dp): %d %s\n", maxq, k, k < 0 ? err : "");
     if (k < 0) return 1;
@@ -45,6 +53,7 @@ int main(int argc, char **argv)
     for (int f = 0; f < 4; f++) {   /* as if playback failed: mark it and pick again */
         src[k].height = -3;
         int k2 = ani_pick(src, ns, maxq, err, sizeof err);
+        while (k2 == -2) k2 = ani_pick(src, ns, maxq, err, sizeof err);
         printf("fallback %d after [%d] failed: %d %s %s %dp\n", f, k, k2, k2 < 0 ? err : src[k2].provider,
                k2 >= 0 ? src[k2].server : "", k2 >= 0 ? src[k2].height : 0);
         if (k2 < 0) break;
@@ -59,7 +68,18 @@ int main(int argc, char **argv)
         free(m);
     }
     if (s->subs[0]) {
-        char *v = net_get2(s->subs, s->referer, s->origin, &st, NULL, err, sizeof err);
+        CURL *subtitle_client = curl_easy_init();
+        char *v = net_get2_final_on(subtitle_client, s->subs, s->referer, s->origin,
+                                     &st, NULL, err, sizeof err, 30000L, NULL, 0);
+        for (int i = 0; i < ns && (!v || st != 200); i++) {
+            const source_t *alt = &src[i];
+            if (strcmp(alt->provider, s->provider) || strcmp(alt->subs, s->subs) ||
+                !strcmp(alt->referer, s->referer)) continue;
+            free(v);
+            v = net_get2_final_on(subtitle_client, s->subs, alt->referer, alt->origin,
+                                   &st, NULL, err, sizeof err, 30000L, NULL, 0);
+        }
+        if (subtitle_client) curl_easy_cleanup(subtitle_client);
         subs_t sb;
         int nc = v ? subs_parse(&sb, v) : 0;
         printf("subs HTTP %ld, %d cues (%.20s)\n", st, nc, v ? v : "");

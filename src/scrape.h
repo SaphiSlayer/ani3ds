@@ -3,6 +3,7 @@
 /* C port of ani-cli 5.2.0's miruro provider (search, episodes, media tracks),
  * plus the home page sections and show details for the graphical interface */
 #include <stddef.h>
+#include <curl/curl.h>
 
 #define ANI_BASE "https://miruro.cx"
 
@@ -42,12 +43,29 @@ typedef struct {
 } episode_t;
 
 typedef struct {
+    char lang[32];
+    char label[48];
+} subtitle_language_t;
+#define SUB_LANGUAGE_MAX 64
+
+typedef struct {
+    char lang[32];
+    char label[48];
+    char file[1024];
+    int preferred;
+} subtitle_track_t;
+
+typedef struct {
     char track[8];       /* ssub (soft subs), sub (hard subs), dub */
     char provider[24], server[64];
     char url[1536];      /* hls master playlist (or a direct file) */
     char referer[256], origin[128];
     int hls;
-    char subs[1024];     /* this provider's English subtitle file, or "" */
+    char subs[1024];     /* selected subtitle file, if available */
+    subtitle_track_t *subtitle;
+    int nsubtitle, subs_match;
+    char *master;         /* validated probe response for this candidate */
+    char final_url[1536]; /* last URL after following the master's redirects */
     int height;          /* set by ani_pick: 0 not checked, >0 best fitting variant, -1 none fits, -2 failed;
                           * the caller sets -3 when playback failed, so the next ani_pick skips it */
     int width;
@@ -64,6 +82,7 @@ int ani_search(const char *query, anime_t **out, char *err, size_t errlen);
 int ani_search_page(const char *query, const char *cursor, anime_t **out, char *next, size_t ncap, char *err, size_t errlen);
 int ani_episodes(const char *id, episode_t **out, char *err, size_t errlen);
 /* episodes plus the show's details (info may be NULL; filled fields overwrite, the rest is kept) */
+int ani_show_on(CURL *worker, const char *id, anime_t *info, episode_t **out, char *err, size_t errlen);
 int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t errlen);
 /* 0 ok: the sections of the home page (spotlight, latest sub / dub episodes, airing, upcoming) */
 int ani_home(home_t *h, char *err, size_t errlen);
@@ -73,5 +92,13 @@ int ani_sources(const char *id, const char *ep, const char *mode /* "sub" | "dub
 /* check master playlists and return the source to play: in the first group (track + subs)
  * that has anything fitting, the first one with a variant of exactly maxq, else the tallest
  * that fits (<= maxq, H.264). Sources with height -3 (failed to play) are skipped. */
+void ani_sources_free(source_t *v, int n);
+void ani_select_subtitles(source_t *v, int n, const char *language);
+int ani_subtitle_languages(const source_t *v, int n, subtitle_track_t *out, int cap);
+/* One watch-page request. Collects selectable site subtitle languages in seen.
+ * Returns 1 for the preferred track, 0 if absent, -1 if availability is unknown. */
+int ani_episode_subtitle(CURL *worker, const char *id, const char *ep, const char *language,
+                         subtitle_language_t *seen, int *nseen, int cap);
+/* -2 means that eight further requests were checked and more remain. */
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen);
 #endif

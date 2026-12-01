@@ -59,12 +59,12 @@ static void sized_url(const char *u, int kind, char *out, size_t cap)
 {
     snprintf(out, cap, "%s", u);
     char *p, rest[176];
-    if ((p = strstr(out, "/media/anime/cover/"))) {
+    if (kind == IMG_COVER && (p = strstr(out, "/media/anime/cover/"))) {
         char *s = p + strlen("/media/anime/cover/"), *e = strchr(s, '/');
         if (e) { snprintf(rest, sizeof rest, "%s", e); snprintf(s, cap - (s - out), "small%s", rest); }
     } else if ((p = strstr(out, "image.tmdb.org/t/p/"))) {
         char *s = p + strlen("image.tmdb.org/t/p/"), *e = strchr(s, '/');
-        if (e) { snprintf(rest, sizeof rest, "%s", e); snprintf(s, cap - (s - out), "%s%s", kind == IMG_STILL ? "w300" : "w500", rest); }
+        if (e) { snprintf(rest, sizeof rest, "%s", e); snprintf(s, cap - (s - out), "%s%s", kind == IMG_STILL ? "w300" : kind == IMG_BACKDROP ? "w780" : "w500", rest); }
     }
 }
 
@@ -72,7 +72,8 @@ static void kind_max(int kind, int *mw, int *mh)
 {
     switch (kind) {
     case IMG_COVER: *mw = 128; *mh = 192; break;
-    case IMG_BACKDROP: *mw = 512; *mh = 256; break;
+    case IMG_BACKDROP: *mw = 800; *mh = 480; break;
+    case IMG_COVER_BG: *mw = 512; *mh = 768; break;
     default: *mw = 256; *mh = 128; break;
     }
 }
@@ -223,6 +224,7 @@ static ent_t *pick(void)
 static void worker(void *arg)
 {
     (void)arg;
+    CURL *client = NULL;
     for (;;) {
         LightEvent_Wait(&g_work);
         if (g_quit) break;
@@ -246,7 +248,8 @@ static void worker(void *arg)
         if (!raw) {
             long st = 0;
             char err[128];
-            got = (u8 *)net_get2(url, NULL, NULL, &st, &ngot, err, sizeof err);
+            if (!client) client = curl_easy_init();
+            got = (u8 *)net_image_get(client, url, &st, &ngot, err, sizeof err);
             if (got && st != 200) { free(got); got = NULL; }
             raw = got;
             nraw = ngot;
@@ -271,6 +274,7 @@ static void worker(void *arg)
         }
         LightLock_Unlock(&g_lock);
     }
+    if (client) curl_easy_cleanup(client);
 }
 
 void img_init(void)

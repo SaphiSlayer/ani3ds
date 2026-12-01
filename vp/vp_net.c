@@ -12,6 +12,7 @@
 #include <curl/curl.h>
 #include "pb.h"
 #include "vp.h"
+#include "net_retry.h"
 
 #define RING_SIZE   (1536 * 1024)
 #define SKIP_MAX    (384 * 1024)     /* forward seeks shorter than this just read ahead */
@@ -39,7 +40,70 @@ char vp_origin[256];
 static s32 g_net_prio = 0x30;
 vp_net_stats_t vp_net_stats;
 
+/* A completed handle keeps its private live connections. Ownership moves only
+ * after curl_easy_perform returns and every callback is finished. Active video
+ * and audio requests always have separate handles. */
+#define IDLE_MAX 4
+static CURL *g_idle[IDLE_MAX];
+static int g_idle_n, g_pool_active;
+static LightLock g_pool_lock;
+
+void vp_net_pool_begin(void)
+{
+    LightLock_Init(&g_pool_lock);
+    g_idle_n = 0;
+    g_pool_active = 1;
+}
+
+void vp_net_pool_end(void)
+{
+    LightLock_Lock(&g_pool_lock);
+    g_pool_active = 0;
+    for (int i = 0; i < g_idle_n; i++) curl_easy_cleanup(g_idle[i]);
+    g_idle_n = 0;
+    LightLock_Unlock(&g_pool_lock);
+}
+
+static CURL *take_handle(void)
+{
+    LightLock_Lock(&g_pool_lock);
+    CURL *e = g_idle_n ? g_idle[--g_idle_n] : NULL;
+    LightLock_Unlock(&g_pool_lock);
+    return e ? e : curl_easy_init();
+}
+
+static void release_handle(CURL *e, int healthy)
+{
+    curl_easy_reset(e);   /* detach callbacks, headers, Range and stack pointers */
+    LightLock_Lock(&g_pool_lock);
+    if (healthy && g_pool_active && g_idle_n < IDLE_MAX) {
+        g_idle[g_idle_n++] = e;
+        e = NULL;
+    }
+    LightLock_Unlock(&g_pool_lock);
+    if (e) curl_easy_cleanup(e);
+}
+
 void vp_net_set_priority(s32 prio) { g_net_prio = prio; }
+static volatile int g_opening, g_open_tls;
+static u32 g_open_start;
+void vp_net_startup_begin(void) {
+    g_open_start = (u32)osGetTime();
+    g_open_tls = 0;
+    g_opening = 1;
+}
+void vp_net_startup_end(void) { g_opening = 0; }
+const char *vp_net_startup_error(void) {
+    if (!g_opening) return NULL;
+    if (g_open_tls) return "TLS handshake failed";
+    if ((u32)((u32)osGetTime() - g_open_start) >= 45000) return "stream opening timed out";
+    return NULL;
+}
+int vp_net_should_abort(void) { return vp_net_abort || vp_net_startup_error() != NULL; }
+static int transfer_progress(void *u, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+    vstream *s = u;
+    return s->stop || vp_net_should_abort();
+}
 
 static size_t on_write(char *d, size_t sz, size_t n, void *u)
 {
@@ -52,9 +116,9 @@ static size_t on_write(char *d, size_t sz, size_t n, void *u)
             s->drop -= k; done += k;
             continue;
         }
-        while (s->fill == RING_SIZE && !s->stop && !vp_net_abort)
+        while (s->fill == RING_SIZE && !s->stop && !vp_net_should_abort())
             CondVar_WaitTimeout(&s->cv, &s->lock, 100 * 1000000LL);
-        if (s->stop || vp_net_abort) { LightLock_Unlock(&s->lock); return 0; }
+        if (s->stop || vp_net_should_abort()) { LightLock_Unlock(&s->lock); return 0; }
         size_t wpos = (s->rpos + s->fill) % RING_SIZE;
         size_t room = RING_SIZE - s->fill;
         size_t chunk = RING_SIZE - wpos;
@@ -101,8 +165,20 @@ static size_t on_header(char *d, size_t sz, size_t n, void *u)
 static void dl_thread(void *arg)
 {
     vstream *s = arg;
-    CURL *e = curl_easy_init();
+    CURL *e = take_handle();
+    if (!e) {
+        LightLock_Lock(&s->lock);
+        s->err = CURLE_OUT_OF_MEMORY;
+        snprintf(s->errbuf, sizeof s->errbuf, "curl init failed");
+        s->done = s->headers = 1;
+        CondVar_Broadcast(&s->cv);
+        LightLock_Unlock(&s->lock);
+        return;
+    }
     pb_curl_prepare(e);
+    curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, transfer_progress);
+    curl_easy_setopt(e, CURLOPT_XFERINFODATA, s);
     curl_easy_setopt(e, CURLOPT_URL, s->url);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_write);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, s);
@@ -129,7 +205,12 @@ static void dl_thread(void *arg)
     CURLcode rc = curl_easy_perform(e);
     long code = 0;
     curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(e);
+    if (vp_debug) {
+        long new_connections = 0;
+        curl_easy_getinfo(e, CURLINFO_NUM_CONNECTS, &new_connections);
+        vp_log("net connections=%ld HTTP %ld curl %d", new_connections, code, (int)rc);
+    }
+    release_handle(e, rc == CURLE_OK && code < 400 && !s->stop);
     curl_slist_free_all(hl);
     LightLock_Lock(&s->lock);
     if (!s->stop) {
@@ -153,7 +234,13 @@ static int start_request(vstream *s, int64_t off)
     s->status = 0;
     s->errbuf[0] = 0;
     s->th = threadCreate(dl_thread, s, 48 * 1024, g_net_prio, -2, false);
-    return s->th ? 0 : -1;
+    if (!s->th) {
+        s->err = CURLE_OUT_OF_MEMORY;
+        s->done = s->headers = 1;
+        snprintf(s->errbuf, sizeof s->errbuf, "cannot start download thread");
+        return -1;
+    }
+    return 0;
 }
 
 static void stop_request(vstream *s)
@@ -172,28 +259,28 @@ static void stop_request(vstream *s)
 static int wait_headers(vstream *s)
 {
     LightLock_Lock(&s->lock);
-    while (!s->headers && !vp_net_abort)
+    while (!s->headers && !vp_net_should_abort())
         CondVar_WaitTimeout(&s->cv, &s->lock, 100 * 1000000LL);
     int st = s->status, err = s->err;
     LightLock_Unlock(&s->lock);
-    if (vp_net_abort) return -1;
+    if (vp_net_should_abort()) return -1;
     if (err || st >= 400 || st == 0) return -5;
     return 0;
 }
 
 /* a connection-level failure (no HTTP answer: Wi-Fi gone, DNS, timeout) as opposed to an HTTP error */
-static int net_down(const vstream *s) { return s->err > 0 && s->err < 400 && s->status < 400; }
+static int net_down(const vstream *s) { return net_retryable(s->err, s->status); }
 
 /* wait up to `ms` unless the player aborts; 0 = aborted */
 static int net_pause(int ms)
 {
     for (int i = 0; i < ms / 100; i++) {
-        if (vp_net_abort) return 0;
+        if (vp_net_should_abort()) return 0;
         svcSleepThread(100 * 1000000LL);
     }
-    return !vp_net_abort;
+    return !vp_net_should_abort();
 }
-#define NET_RETRY_S 120           /* how long a lost connection is waited for before giving up */
+#define NET_RETRY_MS 120000ULL    /* elapsed time, not number of attempts */
 
 int pbnet_open(const char *url, void **handle, int64_t *size)
 {
@@ -202,22 +289,28 @@ int pbnet_open(const char *url, void **handle, int64_t *size)
     s->ring = malloc(RING_SIZE);
     if (!s->ring) { free(s); return -12; }
     s->url = strdup(url);
+    if (!s->url) { free(s->ring); free(s); return -12; }
     s->size = -1;
     LightLock_Init(&s->lock);
     CondVar_Init(&s->cv);
     vp_net_stats.opens++;
+    u64 retry_start = osGetTime();
     int ok = !start_request(s, 0) && !wait_headers(s);
     /* no connection (Wi-Fi dropped for a moment): keep trying instead of failing - ffmpeg would
      * skip the segment after a few failures, and after a longer outage end the stream */
-    for (int t = 0; !ok && net_down(s) && t < NET_RETRY_S; t++) {
+    for (int t = 0; !ok && net_down(s) && !vp_net_should_abort() && osGetTime() - retry_start < NET_RETRY_MS; t++) {
         if (t == 0) vp_log("no connection (%s) - waiting for the network", s->errbuf);
         stop_request(s);
         if (!net_pause(1000)) break;
         ok = !start_request(s, 0) && !wait_headers(s);
-        if (ok) vp_log("connection back after %d s", t + 1);
+        if (ok) vp_log("connection back after %.1f s", (osGetTime() - retry_start) / 1000.0);
     }
     if (!ok) {
-        vp_log("open failed: %.200s (%ld %s)", url, s->status, s->errbuf);
+        vp_log("open failed: %.160s (HTTP %ld, curl %d: %s)", url, s->status, s->err, s->errbuf);
+        if (g_opening && net_tls_error(s->err)) {
+            g_open_tls = 1;
+            vp_log("TLS failure: no network-outage retries; switching server");
+        }
         stop_request(s);
         free(s->ring); free(s->url); free(s);
         return -5;
@@ -232,13 +325,16 @@ int pbnet_read(void *h, unsigned char *buf, int n)
 {
     vstream *s = h;
     LightLock_Lock(&s->lock);
+    u64 retry_start = 0;
     for (int t = 0;; t++) {
-        while (!s->fill && !s->done && !vp_net_abort) {
+        while (!s->fill && !s->done && !vp_net_should_abort()) {
             vp_net_stats.waiting = 1;
             CondVar_WaitTimeout(&s->cv, &s->lock, 100 * 1000000LL);
         }
         vp_net_stats.waiting = 0;
-        if (vp_net_abort || s->fill || !net_down(s) || t >= NET_RETRY_S) break;
+        if (vp_net_should_abort() || s->fill || !net_down(s)) break;
+        if (!retry_start) retry_start = osGetTime();
+        if (osGetTime() - retry_start >= NET_RETRY_MS) break;
         /* the connection broke in the middle of a download: continue from where it stopped */
         LightLock_Unlock(&s->lock);
         if (t == 0) vp_log("download interrupted at %lld (%s) - resuming", (long long)s->pos, s->errbuf);
@@ -248,9 +344,10 @@ int pbnet_read(void *h, unsigned char *buf, int n)
         LightLock_Lock(&s->lock);
         if (!go) break;
     }
-    if (vp_net_abort) { LightLock_Unlock(&s->lock); return -0x54495845; /* AVERROR_EXIT */ }
+    if (vp_net_should_abort()) { LightLock_Unlock(&s->lock); return -0x54495845; /* AVERROR_EXIT */ }
     if (!s->fill) {
         int err = s->err;
+        if (g_opening && net_tls_error(err)) g_open_tls = 1;
         LightLock_Unlock(&s->lock);
         return err ? -5 : 0;
     }
@@ -314,10 +411,17 @@ char *vp_fetch_text(const char *url, long *status)
     vstream *s = h;
     size_t cap = 65536, n = 0;
     char *out = malloc(cap);
+    if (!out) { pbnet_close(h); return NULL; }
     for (;;) {
-        if (n + 4096 + 1 > cap) { cap *= 2; out = realloc(out, cap); }
+        if (n + 4096 + 1 > cap) {
+            cap *= 2;
+            char *tmp = realloc(out, cap);
+            if (!tmp) { free(out); pbnet_close(h); return NULL; }
+            out = tmp;
+        }
         int r = pbnet_read(h, (unsigned char *)out + n, 4096);
-        if (r <= 0) break;
+        if (r < 0) { free(out); pbnet_close(h); return NULL; }
+        if (r == 0) break;
         n += r;
         if (n > 4 * 1024 * 1024) break;
     }

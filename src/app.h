@@ -5,16 +5,20 @@
 #include <stddef.h>
 #include "scrape.h"
 
-#define VERSION "0.3.0"
+#define VERSION "0.3.1"
 #define HIST_MAX 40
 
 /* key: "al:<anilist>:<miruro id>", "mi:<miruro id>", or a 0.1.x hianime slug */
-typedef struct { char key[160]; char title[200]; char ep[16]; char cover[160]; } hist_t;
+typedef struct { char key[160]; char title[200]; char ep[16]; char cover[160]; double pos; } hist_t;
 extern hist_t g_hist[HIST_MAX];
 extern int g_nhist;
 
 /* settings (config.txt) */
 extern char g_mode[8];      /* "sub" | "dub" */
+extern char g_sub_lang[32]; /* preferred soft subtitle language */
+extern subtitle_language_t g_site_langs[SUB_LANGUAGE_MAX];
+extern int g_nsite_langs;
+int observe_subtitle_language(const char *code, const char *label);
 extern int g_subs_on, g_maxq, g_wide, g_subsize, g_bot_off;
 extern int g_ui_text;       /* classic text interface instead of the graphical one */
 extern int g_pics;          /* cover pictures in the graphical interface */

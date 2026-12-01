@@ -13,6 +13,10 @@ extern double vp_start_at;        /* start playback at this position (seconds) w
 extern int vp_wide;
 extern int vp_gain;               /* audio volume in percent (100 = as decoded, up to 400) */               /* 800x240 top screen (twice the pixels across) */
 void vp_net_set_priority(s32 prio);
+void vp_net_startup_begin(void);
+void vp_net_startup_end(void);
+const char *vp_net_startup_error(void);
+int vp_net_should_abort(void);
 char *vp_fetch_text(const char *url, long *status);
 void vp_log(const char *fmt, ...);
 
@@ -36,6 +40,10 @@ typedef struct {
     const u8 *(*sub_mask)(double pts, int *rows, int *changed);
 } vp_ui;
 extern volatile int vp_quit_req;
+void vp_net_pool_begin(void);
+void vp_net_pool_end(void);
+extern const char *vp_master_text;
+extern const char *vp_master_url;
 extern int vp_max_h;                        /* hls: prefer the largest variant up to this height (default 480) */
 extern int vp_debug;                        /* verbose ffmpeg + network logging */            /* set (e.g. from tick) to leave vp_play like B does */
 void vp_set_ui(const vp_ui *ui);

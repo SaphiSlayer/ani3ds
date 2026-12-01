@@ -4,7 +4,7 @@
  * background threads, shown as citro2d images, kept in a small cache. */
 #include <citro2d.h>
 
-enum { IMG_COVER, IMG_BACKDROP, IMG_STILL };
+enum { IMG_COVER, IMG_BACKDROP, IMG_STILL, IMG_COVER_BG };
 
 void img_init(void);
 int img_exit(void);                 /* threads that did not stop (still in a download) */

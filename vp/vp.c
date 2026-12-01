@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <math.h>
 #include <malloc.h>
+#include <curl/curl.h>
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
 #include "libswresample/swresample.h"
@@ -46,6 +47,8 @@ static size_t heap_free(void)
 static const vp_ui *g_ui;
 void vp_set_ui(const vp_ui *ui) { g_ui = ui; }
 volatile int vp_quit_req;
+const char *vp_master_text;
+const char *vp_master_url;
 int vp_max_h = 480;   /* hls: largest variant height to prefer (smallest variant if none fits) */
 double vp_start_at;
 int vp_wide;
@@ -209,32 +212,15 @@ static double pq_span(vp_ctx *c, pqueue *q, double tb)
 /* ------------------------------------------------------------------ helpers */
 static char *url_join(const char *base, const char *rel)
 {
-    char *out;
-    if (strstr(rel, "://")) return strdup(rel);
-    const char *sch = strstr(base, "://");
-    if (!sch) return strdup(rel);
-    if (rel[0] == '/' && rel[1] == '/') {
-        size_t n = sch - base + 1;
-        out = malloc(n + strlen(rel) + 1);
-        memcpy(out, base, n); strcpy(out + n, rel);
-        return out;
-    }
-    const char *host_end = sch + 3 + strcspn(sch + 3, "/?#");
-    if (rel[0] == '/') {
-        size_t n = host_end - base;
-        out = malloc(n + strlen(rel) + 1);
-        memcpy(out, base, n); strcpy(out + n, rel);
-        return out;
-    }
-    const char *q = base + strcspn(base, "?#");
-    const char *slash = q;
-    while (slash > host_end && slash[-1] != '/') slash--;
-    size_t n = slash > host_end ? (size_t)(slash - base) : (size_t)(host_end - base);
-    out = malloc(n + 1 + strlen(rel) + 1);
-    memcpy(out, base, n);
-    if (slash <= host_end) out[n++] = '/';
-    strcpy(out + n, rel);
-    return out;
+    CURLU *u = curl_url();
+    char *result = NULL, *copy = NULL;
+    if (u && !curl_url_set(u, CURLUPART_URL, base, 0) &&
+        !curl_url_set(u, CURLUPART_URL, rel, 0) &&
+        !curl_url_get(u, CURLUPART_URL, &result, 0))
+        copy = strdup(result);
+    curl_free(result);
+    curl_url_cleanup(u);
+    return copy;
 }
 
 static int attr_int(const char *line, const char *key)
@@ -261,10 +247,16 @@ static int attr_str(const char *line, const char *key, char *out, size_t cap)
  * quality level. Returns a URL to open (data: or http) or NULL = use as is. */
 static char *hls_choose(const char *url)
 {
-    long st;
-    char *txt = vp_fetch_text(url, &st);
+    long st = 0;
+    const char *base = vp_master_url && vp_master_url[0] ? vp_master_url : url;
+    char *txt = vp_master_text ? strdup(vp_master_text) : vp_fetch_text(url, &st);
     if (!txt) return NULL;
-    if (!strstr(txt, "#EXT-X-STREAM-INF")) { free(txt); return NULL; }
+    if (!strstr(txt, "#EXT-X-STREAM-INF")) {
+        free(txt);
+        return vp_master_text && strcmp(base, url) ? strdup(base) : NULL;
+    }
+    char *audio_txt = strdup(txt);
+    if (!audio_txt) { free(txt); return NULL; }
     char best_uri[2048] = "", best_audio[128] = "";
     int best_score = -1, best_bw = 0;
     char *save = NULL;
@@ -300,13 +292,14 @@ static char *hls_choose(const char *url)
         line = strtok_r(NULL, "\n", &save);
     }
     free(txt);
-    if (!best_uri[0]) { vp_log("hls: no H.264 variant in master playlist"); return NULL; }
-    char *vuri = url_join(url, best_uri);
+    if (!best_uri[0]) { free(audio_txt); vp_log("hls: no H.264 variant in master playlist"); return NULL; }
+    char *vuri = url_join(base, best_uri);
+    if (!vuri) { free(audio_txt); return NULL; }
     vp_log("hls: picked variant (score %d, %d bps)", best_score, best_bw);
-    if (!best_audio[0]) return vuri;
+    if (!best_audio[0]) { free(audio_txt); return vuri; }
 
     /* the variant has a separate audio rendition: find its URI */
-    txt = vp_fetch_text(url, &st);
+    txt = audio_txt;
     char aurl[2048] = "";
     if (txt) {
         save = NULL;
@@ -326,7 +319,8 @@ static char *hls_choose(const char *url)
         free(txt);
     }
     if (!aurl[0]) return vuri;   /* audio is muxed into the variant */
-    char *aabs = url_join(url, aurl);
+    char *aabs = url_join(base, aurl);
+    if (!aabs) { free(vuri); return NULL; }
     size_t cap = strlen(vuri) + strlen(aabs) + 512;
     char *m3u = malloc(cap);
     snprintf(m3u, cap,
@@ -342,7 +336,7 @@ static char *hls_choose(const char *url)
     return out;
 }
 
-static int interrupt_cb(void *u) { return vp_net_abort; }
+static int interrupt_cb(void *u) { return vp_net_should_abort(); }
 
 /* ------------------------------------------------------------------ audio */
 static void audio_reclaim(vp_ctx *c)
@@ -1198,6 +1192,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     GSPGPU_FramebufferFormat old_fmt = gfxGetScreenFormat(GFX_TOP);
     bool old_3d = gfxIs3D();
     err[0] = 0;
+    if (!c) { snprintf(err, errlen, "out of memory"); return -1; }
     LightLock_Init(&c->lock);
     c->vidx = c->aidx = -1;
     c->audio_from = -1e9;
@@ -1216,6 +1211,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     if (vp_debug) av_log_set_callback(vp_av_log_cb);
     u64 t_open = osGetTime();
 
+    vp_net_pool_begin();
+    vp_net_startup_begin();
     vp_log("opening %.180s", url);
     const AVInputFormat *ifmt = NULL;
     const char *path_end = url + strcspn(url, "?#");
@@ -1224,7 +1221,9 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         open_url = hls_choose(url);
         ifmt = av_find_input_format("hls");
     }
+    if (vp_net_should_abort()) { snprintf(err, errlen, "stream opening interrupted"); goto out; }
     c->fmt = avformat_alloc_context();
+    if (!c->fmt) { snprintf(err, errlen, "out of memory"); goto out; }
     c->fmt->interrupt_callback.callback = interrupt_cb;
     c->fmt->probesize = 2 * 1024 * 1024;
     c->fmt->max_analyze_duration = 3 * AV_TIME_BASE;
@@ -1244,7 +1243,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     vp_log("opened input (%s) in %.1fs", c->fmt->iformat ? c->fmt->iformat->name : "?", (osGetTime() - t_open) / 1000.0);
     r = avformat_find_stream_info(c->fmt, NULL);
     vp_log("stream info done at %.1fs", (osGetTime() - t_open) / 1000.0);
-    if (r < 0) { snprintf(err, errlen, "cannot read stream info"); goto out; }
+    if (r < 0 || vp_net_should_abort()) { snprintf(err, errlen, "cannot read stream info"); goto out; }
+    vp_net_startup_end();
     c->vidx = av_find_best_stream(c->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     c->aidx = av_find_best_stream(c->fmt, AVMEDIA_TYPE_AUDIO, -1, c->vidx, NULL, 0);
     if (c->vidx < 0 && c->aidx < 0) { snprintf(err, errlen, "no audio or video found"); goto out; }
@@ -1596,9 +1596,12 @@ stop:
     if (taud) { threadJoin(taud, U64_MAX); threadFree(taud); }
     vp_log("stopping: threads done");
 out:
+    { const char *why = vp_net_startup_error(); if (why) snprintf(err, errlen, "%s", why); }
+    vp_net_startup_end();
     vp_net_abort = 1;
     if (c->ndsp_ok) { ndspChnWaveBufClear(AUD_CH); ndspChnReset(AUD_CH); ndspExit(); }
     if (c->fmt) avformat_close_input(&c->fmt);
+    vp_net_pool_end();
     vp_net_abort = 0;
     pq_clear(c, &c->vq); pq_clear(c, &c->aq);
     pq_clear(c, &c->pv); pq_clear(c, &c->pa);
