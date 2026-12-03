@@ -10,9 +10,13 @@ OUT=${FFMPEG_OUT:-/root/3ds-rc/player/ffmpeg-3ds}
 # Use the repository's protocol source, including for a fresh CI checkout.
 cp "$ROOT/deps/ffmpeg/pbnet.c" "$SRC/libavformat/pbnet.c"
 cd "$SRC"
+# FFmpeg 5.1 predates GCC 14+ treating legacy incompatible-pointer warnings
+# as errors. ARM newlib uses long for int32_t, unlike several upstream int
+# declarations. Preserve the warnings and disable type-based alias assumptions
+# only in the third-party build; Ani3DS itself keeps strict compiler diagnostics.
 ./configure --enable-cross-compile --cross-prefix=arm-none-eabi- --prefix="$OUT" \
   --cpu=armv6k --arch=arm --target-os=none \
-  --extra-cflags="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__ -std=gnu11 -O2 -ffunction-sections -fdata-sections" \
+  --extra-cflags="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__ -std=gnu11 -Wno-error=incompatible-pointer-types -fno-strict-aliasing -O2 -ffunction-sections -fdata-sections" \
   --extra-ldflags="-specs=3dsx.specs -mfloat-abi=hard -mtp=soft -L$DEVKITPRO/libctru/lib" --extra-libs="-lctru -lm" \
   --disable-everything --disable-programs --disable-doc --disable-avdevice --disable-postproc --disable-swscale \
   --disable-network --disable-pthreads --disable-w32threads --disable-os2threads --disable-asm --enable-inline-asm \
