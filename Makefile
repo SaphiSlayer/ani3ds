@@ -60,6 +60,8 @@ linux-test:
 	$(OUT)/video-watchdog-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/avcc-test test/test_avcc.c
 	$(OUT)/avcc-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/http-range-test test/test_http_range.c
+	$(OUT)/http-range-test
 
 clean:
 	rm -rf $(OUT)

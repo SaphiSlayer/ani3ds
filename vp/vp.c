@@ -102,6 +102,8 @@ typedef struct {
     int pic_w, pic_h;           /* the picture inside the decoded frame (MVD may shrink it) */
     u8 *mvd_in; size_t mvd_in_cap;
     u8 *mvd_out;
+    u16 mark_value[4];
+    unsigned mark_serial;
     MVDSTD_Config cfg;
     double pts_list[48]; int npts;
     u16 *ring[VRING]; double ring_pts[VRING]; u32 ring_hash[VRING];
@@ -551,6 +553,11 @@ static int video_setup(vp_ctx *c)
         c->pic_w = w; c->pic_h = h;
     }
 
+    if (c->ow < 16 || c->oh < 16 || c->pic_w <= 0 || c->pic_h <= 0 ||
+        c->vis_w <= 0 || c->vis_h <= 0) {
+        vp_log("unsupported video geometry"); return -1;
+    }
+
     /* MVD's work buffer must hold every reference frame the stream may use, and the mvd module
      * does not check it. Size it like MVDSTD:CalculateWorkBufSize does with a
      * level: frame = macroblocks * 384 bytes, refs = the level's DPB limit / macroblocks (max 16),
@@ -684,7 +691,6 @@ static double pts_take_min(vp_ctx *c)
 }
 
 /* marker pixels in the output corners: changed = MVD wrote a picture */
-#define MVD_MARK 0x1111
 static void mark_lines(vp_ctx *c, int flush)
 {
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
@@ -707,14 +713,23 @@ static void mvd_mark(vp_ctx *c)
 {
     mvd_target(c);
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
-    o[0] = o[w - 1] = o[(h - 1) * w] = o[h * w - 1] = MVD_MARK;
+    /* Different, rotating sentinels prevent a legitimate still/letterboxed
+     * picture with four identical corner colors from being counted as no output. */
+    u16 seed = (u16)(++c->mark_serial * 0x9e37u);
+    c->mark_value[0] = seed ^ 0x1111u;
+    c->mark_value[1] = seed ^ 0x5555u;
+    c->mark_value[2] = seed ^ 0xaaaau;
+    c->mark_value[3] = seed ^ 0xeeeeu;
+    o[0] = c->mark_value[0]; o[w - 1] = c->mark_value[1];
+    o[(h - 1) * w] = c->mark_value[2]; o[h * w - 1] = c->mark_value[3];
     mark_lines(c, 1);
 }
 static int mvd_written(vp_ctx *c)
 {
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
     mark_lines(c, 0);
-    return o[0] != MVD_MARK || o[w - 1] != MVD_MARK || o[(h - 1) * w] != MVD_MARK || o[h * w - 1] != MVD_MARK;
+    return o[0] != c->mark_value[0] || o[w - 1] != c->mark_value[1] ||
+           o[(h - 1) * w] != c->mark_value[2] || o[h * w - 1] != c->mark_value[3];
 }
 static int mvd_set_out(vp_ctx *c)
 {
@@ -890,9 +905,12 @@ static void video_decode(vp_ctx *c, AVPacket *p)
     state_store(&c->dphase, 4);
     if (!mvd_set_out(c)) return;
     c->mvd_dirty = 1;
-    Result r = mvdstdProcessVideoFrame(b, n, 0, NULL);
+    MVDSTD_ProcessNALUnitOut nal_out = {0};
+    Result r = mvdstdProcessVideoFrame(b, n, 0, &nal_out);
     c->nproc++;
     c->last_r = r;
+    if (vp_debug && r == MVD_STATUS_INCOMPLETEPROCESSING)
+        vp_log("mvd partial input: %lu of %lu bytes remain", (unsigned long)nal_out.remaining_size, (unsigned long)n);
     if (c->mvd_first) r = mvdstdProcessVideoFrame(b, n, 0, NULL);
     c->mvd_first = 0;
     if (MVD_CHECKNALUPROC_SUCCESS(r)) {
@@ -1724,7 +1742,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         c->prev_clock = clock;
 
         /* show the newest frame that is due (late frames are dropped) */
-        if (started && c->vidx >= 0) {
+        if (started && !paused && !lid_closed && c->vidx >= 0) {
             int show = -1, consume = 0;
             LightLock_Lock(&c->lock);
             label_queue(c, 2);
