@@ -78,6 +78,12 @@ make            # build/ani3ds.cia and build/ani3ds.3dsx
 make linux-test # host builds of the scraper tests (build/t, build/th: home page and show details, build/ts: search pages)
 ```
 
+### GitHub Actions
+
+The build workflow compiles host tests and cross-compiles the player with devkitPro's Linux container, FFmpeg 5.1.10 (including the repository's custom HTTP protocol), makerom and bannertool. Open **Actions → Ani3DS build and tests**, select a successful run, and download the `ani3ds-<commit SHA>` artifact. It includes CIA and 3DSX files, checksums and toolchain package versions. The workflow never creates releases. The CIA is required for hardware video decoding.
+
+The workflow uses the container's Mozilla-based CA certificate bundle instead of a local NetSurf checkout. The container tag tracks devkitPro updates; build package versions are recorded for diagnostics. A successful build does not replace hardware testing.
+
 ## Layout
 - `src/` app: `main3ds.c` (settings, history, playback, classic interface), `gui.c` (graphical interface), `gx.c` (drawing, system font), `img.c` (picture downloads and decoding), scraper, network, subtitles, overlay; `js.c` reads the data miruro's pages embed
 - `vp/` video player (ffmpeg demux, MVD video, GPU display with citro2d, NDSP audio, A/V sync)

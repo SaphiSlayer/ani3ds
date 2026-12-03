@@ -4,14 +4,14 @@ DEVKITPRO ?= /opt/devkitpro
 PREFIX    := $(DEVKITPRO)/devkitARM/bin/arm-none-eabi-
 CC        := $(PREFIX)gcc
 TOOLS     := $(DEVKITPRO)/tools/bin
-MAKEROM   := /root/3ds-rc/tools/Project_CTR/makerom/bin/makerom
-BANNERTOOL:= /root/3ds-rc/player/fourthtube/resource/tools/bannertool
-FFMPEG    := /root/3ds-rc/player/ffmpeg-3ds
-CABUNDLE  := /root/3ds-rc/netsurf/upstream/netsurf/resources/ca-bundle
+MAKEROM   ?= /root/3ds-rc/tools/Project_CTR/makerom/bin/makerom
+BANNERTOOL?= /root/3ds-rc/player/fourthtube/resource/tools/bannertool
+FFMPEG    ?= /root/3ds-rc/player/ffmpeg-3ds
+CABUNDLE  ?= /root/3ds-rc/netsurf/upstream/netsurf/resources/ca-bundle
 OUT       := build
 
 ARCH      := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-CFLAGS    := -O2 -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEBUG -D_GNU_SOURCE \
+CFLAGS    := -std=gnu11 -O2 -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEBUG -D_GNU_SOURCE \
              -I$(DEVKITPRO)/libctru/include -I$(DEVKITPRO)/portlibs/3ds/include -Isrc -Ivp -I$(FFMPEG)/include \
              -Wall -Wno-unused-parameter -Wno-format-truncation
 LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,--wrap=mbedtls_ssl_handshake -Wl,-Map,$(OUT)/ani3ds.map \
