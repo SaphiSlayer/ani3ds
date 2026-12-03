@@ -85,21 +85,19 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          make -j"$(nproc)" \
+          make -j"$(nproc)" build/ani3ds.cia \
             FFMPEG="$RUNNER_TEMP/ani3ds-deps/ffmpeg-3ds" \
             MAKEROM="$RUNNER_TEMP/ani3ds-tools/makerom" \
             BANNERTOOL="$RUNNER_TEMP/ani3ds-tools/bannertool" \
             CABUNDLE=/etc/ssl/certs/ca-certificates.crt
           test -s build/ani3ds.cia
-          test -s build/ani3ds.3dsx
-          sha256sum build/ani3ds.cia build/ani3ds.3dsx > build/SHA256SUMS.txt
+          sha256sum build/ani3ds.cia > build/SHA256SUMS.txt
       - name: Upload compiled files (not a release)
         uses: actions/upload-artifact@v4
         with:
           name: ani3ds-${{ github.sha }}
           path: |
             build/ani3ds.cia
-            build/ani3ds.3dsx
             build/SHA256SUMS.txt
             toolchain-versions.txt
           if-no-files-found: error
