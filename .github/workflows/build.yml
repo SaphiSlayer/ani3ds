@@ -57,18 +57,15 @@ jobs:
           dkp-pacman -S --needed --noconfirm 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib 3ds-libjpeg-turbo 3ds-libpng
           /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc --version
           dkp-pacman -Q > "$GITHUB_WORKSPACE/toolchain-versions.txt"
-      - name: Install CIA packaging tools
+      - name: Install banner tool
         shell: bash
         run: |
           set -euxo pipefail
           mkdir -p "$RUNNER_TEMP/ani3ds-tools"
           cd "$RUNNER_TEMP/ani3ds-tools"
-          curl --fail --location --retry 3 -o makerom.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip
-          echo '287b809dec064e0ad597e3d272c49ecb7eed41693d5ee6fef9d8a8aa24c2497e  makerom.zip' | sha256sum -c -
-          unzip -j makerom.zip makerom
           curl --fail --location --retry 3 -o bannertool.zip https://github.com/Epicpkmn11/bannertool/releases/download/v1.2.2/bannertool.zip
           unzip -j bannertool.zip linux-x86_64/bannertool
-          chmod +x makerom bannertool
+          chmod +x bannertool
       - name: Cross-compile FFmpeg with Ani3DS protocol
         shell: bash
         run: |
@@ -81,27 +78,27 @@ jobs:
           export FFMPEG_OUT="$PWD/ffmpeg-3ds"
           export JOBS="$(nproc)"
           bash "$GITHUB_WORKSPACE/deps/build-ffmpeg.sh"
-      - name: Compile and package Ani3DS
+      - name: Compile Ani3DS and prepare CIA inputs
         shell: bash
         run: |
           set -euxo pipefail
-          make -j"$(nproc)" build/ani3ds.cia \
+          make -j"$(nproc)" build/ani3ds.elf build/ani3ds.smdh build/ani3ds.bnr build/romfs/ca-bundle \
             FFMPEG="$RUNNER_TEMP/ani3ds-deps/ffmpeg-3ds" \
-            MAKEROM="$RUNNER_TEMP/ani3ds-tools/makerom" \
             BANNERTOOL="$RUNNER_TEMP/ani3ds-tools/bannertool" \
             CABUNDLE=/etc/ssl/certs/ca-certificates.crt
-          test -s build/ani3ds.cia
-          sha256sum build/ani3ds.cia > build/SHA256SUMS.txt
-      - name: Upload compiled files (not a release)
+          cp toolchain-versions.txt build/toolchain-versions.txt
+      - name: Transfer CIA packaging inputs
         uses: actions/upload-artifact@v4
         with:
-          name: ani3ds-${{ github.sha }}
+          name: cia-inputs-${{ github.sha }}
           path: |
-            build/ani3ds.cia
-            build/SHA256SUMS.txt
-            toolchain-versions.txt
+            build/ani3ds.elf
+            build/ani3ds.smdh
+            build/ani3ds.bnr
+            build/romfs/ca-bundle
+            build/toolchain-versions.txt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
       - name: Upload configure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
@@ -110,3 +107,51 @@ jobs:
           path: ${{ runner.temp }}/ani3ds-deps/ffmpeg-*/ffbuild/config.log
           if-no-files-found: ignore
           retention-days: 7
+
+  package-cia:
+    # makerom 0.19.0 requires GLIBC >= 2.38; Ubuntu 24.04 has 2.39.
+    # Do not execute it inside the Debian-based devkitPro container.
+    runs-on: ubuntu-24.04
+    needs: [build-3ds, host-tests]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: cia-inputs-${{ github.sha }}
+          path: build
+      - name: Install compatible makerom
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/ani3ds-tools"
+          cd "$RUNNER_TEMP/ani3ds-tools"
+          curl --fail --location --retry 3 -o makerom.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip
+          echo '287b809dec064e0ad597e3d272c49ecb7eed41693d5ee6fef9d8a8aa24c2497e  makerom.zip' | sha256sum -c -
+          unzip -j makerom.zip makerom
+          chmod +x makerom
+          ldd --version
+      - name: Package CIA
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd build
+          test -s ani3ds.elf
+          test -s ani3ds.smdh
+          test -s ani3ds.bnr
+          test -s romfs/ca-bundle
+          "$RUNNER_TEMP/ani3ds-tools/makerom" -f cia -elf ani3ds.elf -rsf ../3ds/ani3ds.rsf -icon ani3ds.smdh -banner ani3ds.bnr -o ani3ds.cia
+          test -s ani3ds.cia
+          sha256sum ani3ds.cia > SHA256SUMS.txt
+      - name: Upload CIA (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ani3ds-${{ github.sha }}
+          path: |
+            build/ani3ds.cia
+            build/SHA256SUMS.txt
+            build/toolchain-versions.txt
+          if-no-files-found: error
+          retention-days: 14
