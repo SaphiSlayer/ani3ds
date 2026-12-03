@@ -24,7 +24,7 @@ vpath %.c src vp
 
 all: $(OUT)/ani3ds.3dsx $(OUT)/ani3ds.cia
 
-$(OUT)/%.o: %.c $(wildcard src/*.h) vp/vp.h
+$(OUT)/%.o: %.c $(wildcard src/*.h vp/*.h)
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -58,6 +58,8 @@ linux-test:
 	$(OUT)/source-pick-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/video-watchdog-test test/test_video_watchdog.c -lm
 	$(OUT)/video-watchdog-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/avcc-test test/test_avcc.c
+	$(OUT)/avcc-test
 
 clean:
 	rm -rf $(OUT)
