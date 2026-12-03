@@ -250,7 +250,12 @@ static void stop_request(vstream *s)
     s->stop = 1;
     CondVar_Broadcast(&s->cv);
     LightLock_Unlock(&s->lock);
-    threadJoin(s->th, U64_MAX);
+    /* This can also run on the main thread during open/close. If curl cannot
+     * cancel a request, never free its live callback/ring state. */
+    if (threadJoin(s->th, 15000000000ULL) != 0) {
+        svcExitProcess();
+        for (;;) svcSleepThread(1000000000LL);
+    }
     threadFree(s->th);
     s->th = NULL;
 }

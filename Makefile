@@ -56,6 +56,8 @@ linux-test:
 	gcc -O1 -g -Wall -ffunction-sections -fdata-sections -Isrc -Wl,--gc-sections -o $(OUT)/source-pick-test test/test_source_pick.c src/scrape.c -lcurl
 	$(OUT)/net-retry-test
 	$(OUT)/source-pick-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/video-watchdog-test test/test_video_watchdog.c -lm
+	$(OUT)/video-watchdog-test
 
 clean:
 	rm -rf $(OUT)

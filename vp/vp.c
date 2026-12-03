@@ -14,6 +14,7 @@
 #include <math.h>
 #include <malloc.h>
 #include <curl/curl.h>
+#include "video_watchdog.h"
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
 #include "libswresample/swresample.h"
@@ -72,6 +73,10 @@ typedef struct {
     /* shared state */
     LightLock lock;
     volatile int quit, reader_eof, decoder_done, seek_req, reader_parked, decoder_parked, audio_parked;
+    int seek_serial;             /* main-thread-owned generation, zero means running */
+    int fatal;                   /* atomic worker allocation/decoder failure */
+    u32 mvd_work_size;
+    int c2d_ok;
     double seek_to;
     int reader_err;
     pqueue vq, aq;              /* read ahead, not decoded yet */
@@ -141,9 +146,18 @@ typedef struct {
     C3D_Tex stex;               /* subtitle text, 512x128 RGBA8 */
 } vp_ctx;
 
+static void worker_fail(vp_ctx *c)
+{
+    __atomic_store_n(&c->fatal, 1, __ATOMIC_RELEASE);
+}
+static int seek_pending(vp_ctx *c)
+{
+    return __atomic_load_n(&c->seek_req, __ATOMIC_ACQUIRE);
+}
 static void pq_push(vp_ctx *c, pqueue *q, AVPacket *p)
 {
     pnode *n = malloc(sizeof *n);
+    if (!n) { av_packet_free(&p); worker_fail(c); return; }
     n->p = p; n->next = NULL;
     LightLock_Lock(&c->lock);
     if (q->tail) q->tail->next = n; else q->head = n;
@@ -409,8 +423,8 @@ static int audio_room(vp_ctx *c)
 static void audio_write(vp_ctx *c, const s16 *pcm, int frames)
 {
     while (frames > 0) {
-        while (!audio_room(c) && !c->quit && !c->seek_req) svcSleepThread(4000000);
-        if (c->quit || c->seek_req) return;
+        while (!audio_room(c) && !c->quit && !seek_pending(c)) svcSleepThread(4000000);
+        if (c->quit || seek_pending(c)) return;
         if (c->fill == 0) c->wb_pts[c->q_tail] = c->next_apts;
         int n = BUF_FRAMES - c->fill;
         if (n > frames) n = frames;
@@ -439,7 +453,9 @@ static void audio_decode(vp_ctx *c, AVPacket *p)
             if (fabs(t - c->next_apts) > 0.15) { audio_submit(c); c->next_apts = t; }
         }
         int maxout = swr_get_out_samples(c->swr, f->nb_samples);
-        s16 *tmp = malloc(maxout * 4 + 64);
+        if (maxout < 0 || (size_t)maxout > (SIZE_MAX - 64) / 4) { worker_fail(c); return; }
+        s16 *tmp = malloc((size_t)maxout * 4 + 64);
+        if (!tmp) { worker_fail(c); return; }
         uint8_t *outp[1] = { (uint8_t *)tmp };
         int got = swr_convert(c->swr, outp, maxout, (const uint8_t **)f->extended_data, f->nb_samples);
         if (got > 0) audio_write(c, tmp, got);
@@ -473,6 +489,7 @@ static int round_up16(int v) { return (v + 15) & ~15; }
 static int video_setup(vp_ctx *c)
 {
     int w = c->vpar->width, h = c->vpar->height;
+    if (w <= 0 || h <= 0 || w > 1920 || h > 720) return -1;
     c->pw = round_up16(w); c->ph = round_up16(h);
     /* citro2d draws in 400x240 coordinates on the top screen also in wide mode (the 800 px
      * target just has twice the pixels across), so the layout is the same in both */
@@ -511,12 +528,11 @@ static int video_setup(vp_ctx *c)
     vp_log("mvd work buffer %lu KB (level %d, %d refs, linear free %lu KB)", (unsigned long)(need >> 10), lvl, refs,
            (unsigned long)(linearSpaceFree() >> 10));
     Result r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, need, NULL);
-    if (r && c->ph <= 736)   /* 720p and smaller ran fine with up to 14 MB before: old fallback */
-        for (int mb = 14; mb >= 5 && r; mb--)
-            r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, mb * 1000000, NULL);
+    /* Never initialize MVD with less than its calculated requirement. */
     if (r) { vp_log("mvdstdInit failed: %08lx (needed %lu KB, linear free %lu KB)", r, (unsigned long)(need >> 10),
                     linearSpaceFree() / 1024); return -1; }
     c->mvd_ok = 1;
+    c->mvd_work_size = need;
     c->src_w = c->ow; c->src_h = c->oh;
     c->ntx = c->nty = 1;
     c->tx[0] = c->ty[0] = 0;
@@ -575,6 +591,7 @@ static u8 *mvd_buf(vp_ctx *c, size_t need)
 {
     if (need > c->mvd_in_cap) {
         if (c->mvd_in) linearFree(c->mvd_in);
+        if (need > SIZE_MAX - 65536) { c->mvd_in = NULL; c->mvd_in_cap = 0; return NULL; }
         c->mvd_in_cap = need + 65536;
         c->mvd_in = linearAlloc(c->mvd_in_cap);
         if (!c->mvd_in) c->mvd_in_cap = 0;
@@ -687,7 +704,7 @@ static int mvd_render_one(vp_ctx *c)
 static int mvd_emit(vp_ctx *c)
 {
     c->dphase = 6;
-    if (c->quit || c->seek_req) return 0;
+    if (c->quit || seek_pending(c)) return 0;
     int slot = 0;
     while (slot < c->nslot - 1 && c->ring[slot] != (u16 *)c->mvd_out) slot++;
     {   /* a few points of the picture for the 'new frames' counter */
@@ -714,7 +731,7 @@ static int mvd_emit(vp_ctx *c)
         LightLock_Lock(&c->lock);
         int full = c->r_count >= c->nslot - 1;
         LightLock_Unlock(&c->lock);
-        if (!full || c->quit || c->seek_req) break;
+        if (!full || c->quit || seek_pending(c)) break;
         svcSleepThread(3000000);
     }
     return 1;
@@ -728,10 +745,10 @@ static int pkt_disposable(vp_ctx *c, const AVPacket *p)
     if (c->avcc) {
         int o = 0;
         while (o + c->nal_len < n) {
-            int len = 0;
+            u32 len = 0;
             for (int i = 0; i < c->nal_len; i++) len = (len << 8) | d[o + i];
             o += c->nal_len;
-            if (len <= 0 || o + len > n) break;
+            if (!len || len > (u32)(n - o)) return 0;
             int t = d[o] & 31;
             if (t == 1 || t == 5) { slices++; if (d[o] & 0x60) return 0; }
             o += len;
@@ -758,12 +775,14 @@ static void video_decode(vp_ctx *c, AVPacket *p)
         /* hand SPS and PPS to the decoder first */
         int nsps = ex[5] & 31, off = 6;
         for (int k = 0; k < 2; k++) {
+            if (k && off >= c->vpar->extradata_size) { worker_fail(c); return; }
             int cnt = k == 0 ? nsps : ex[off++];
             for (int i = 0; i < cnt && off + 2 <= c->vpar->extradata_size; i++) {
                 int len = (ex[off] << 8) | ex[off + 1];
                 off += 2;
-                if (off + len > c->vpar->extradata_size) break;
-                u8 *b = mvd_buf(c, len + 16);
+                if (len <= 0 || len > c->vpar->extradata_size - off) { worker_fail(c); return; }
+                u8 *b = mvd_buf(c, (size_t)len + 16);
+                if (!b) { worker_fail(c); return; }
                 size_t n = put_nal(b, ex + off, len);
                 Result r = mvdstdProcessVideoFrame(b, n, 0, NULL);
                 if (!MVD_CHECKNALUPROC_SUCCESS(r)) vp_log("mvd: param set rejected %08lx", r);
@@ -771,19 +790,21 @@ static void video_decode(vp_ctx *c, AVPacket *p)
             }
         }
     }
-    u8 *b = mvd_buf(c, p->size * 2 + 64);
-    if (!b) return;
+    if (p->size <= 0 || (size_t)p->size > (SIZE_MAX - 64) / 2) return;
+    u8 *b = mvd_buf(c, (size_t)p->size * 2 + 64);
+    if (!b) { worker_fail(c); return; }
     size_t n = 0;
     if (c->avcc) {
         int so = 0;
         while (so + c->nal_len <= p->size) {
-            int len = 0;
+            u32 len = 0;
             for (int i = 0; i < c->nal_len; i++) len = (len << 8) | p->data[so + i];
             so += c->nal_len;
-            if (len <= 0 || so + len > p->size) break;
+            if (!len || len > (u32)(p->size - so)) return;
             n += put_nal(b + n, p->data + so, len);
-            so += len;
+            so += (int)len;
         }
+        if (so != p->size || !n) return;
     } else {
         memcpy(b, p->data, p->size);
         n = p->size;
@@ -798,13 +819,13 @@ static void video_decode(vp_ctx *c, AVPacket *p)
     /* pictures still pending from the last packet come out first */
     if (c->drain) {
         c->dphase = 5;
-        while (!c->quit && !c->seek_req && mvd_render_one(c)) {
+        while (!c->quit && !seek_pending(c) && mvd_render_one(c)) {
             c->n_drain_out++;
             if (!mvd_emit(c)) return;
         }
         c->drain = 0;
     }
-    if (c->quit || c->seek_req) return;
+    if (c->quit || seek_pending(c)) return;
     mvd_mark(c);
     mvd_set_out(c);
     c->dphase = 4;
@@ -837,8 +858,13 @@ static void reader_thread(void *arg)
 {
     vp_ctx *c = arg;
     while (!c->quit) {
-        if (c->seek_req) { c->reader_parked = 1; svcSleepThread(5000000); continue; }
-        c->reader_parked = 0;
+        int request = seek_pending(c);
+        if (request) {
+            __atomic_store_n(&c->reader_parked, request, __ATOMIC_RELEASE);
+            svcSleepThread(5000000); continue;
+        }
+        __atomic_store_n(&c->reader_parked, 0, __ATOMIC_RELEASE);
+        if (c->reader_eof) { svcSleepThread(20000000); continue; }
         LightLock_Lock(&c->lock);
         size_t bytes = c->vq.bytes + c->aq.bytes;
         int acount = c->aq.count;
@@ -849,16 +875,15 @@ static void reader_thread(void *arg)
         if (++nread % 128 == 0 || low) low = heap_free() < (6u << 20);
         if (low && bytes > (2u << 20)) { svcSleepThread(50000000); continue; }
         AVPacket *p = av_packet_alloc();
+        if (!p) { worker_fail(c); break; }
         int r = av_read_frame(c->fmt, p);
         if (r == AVERROR(EAGAIN)) { av_packet_free(&p); svcSleepThread(5000000); continue; }
         if (r < 0) {
             av_packet_free(&p);
-            if (c->seek_req) continue;
+            if (seek_pending(c)) continue;
             c->reader_err = r == AVERROR_EOF ? 0 : r;
             c->reader_eof = 1;
-            while (!c->quit && !c->seek_req) svcSleepThread(20000000);
-            if (c->quit) break;
-            continue;
+            continue;   /* EOF wait at loop top still acknowledges seek generations */
         }
         if (p->stream_index == c->vidx) pq_push(c, &c->vq, p);
         else if (p->stream_index == c->aidx) pq_push(c, &c->aq, p);
@@ -870,8 +895,12 @@ static void decoder_thread(void *arg)
 {
     vp_ctx *c = arg;
     while (!c->quit) {
-        if (c->seek_req) { c->decoder_parked = 1; svcSleepThread(3000000); continue; }
-        c->decoder_parked = 0;
+        int request = seek_pending(c);
+        if (request) {
+            __atomic_store_n(&c->decoder_parked, request, __ATOMIC_RELEASE);
+            svcSleepThread(3000000); continue;
+        }
+        __atomic_store_n(&c->decoder_parked, 0, __ATOMIC_RELEASE);
         int did = 0;
         if (c->vidx >= 0 && c->mvd_ok) {
             LightLock_Lock(&c->lock);
@@ -941,8 +970,12 @@ static void audio_thread(void *arg)
 {
     vp_ctx *c = arg;
     while (!c->quit) {
-        if (c->seek_req) { c->audio_parked = 1; svcSleepThread(3000000); continue; }
-        c->audio_parked = 0;
+        int request = seek_pending(c);
+        if (request) {
+            __atomic_store_n(&c->audio_parked, request, __ATOMIC_RELEASE);
+            svcSleepThread(3000000); continue;
+        }
+        __atomic_store_n(&c->audio_parked, 0, __ATOMIC_RELEASE);
         if (!c->key_wait && audio_free_slots(c) >= 3 && audio_step(c)) continue;
         LightLock_Lock(&c->lock);
         int empty = !c->aq.count;
@@ -972,9 +1005,11 @@ static void sub_upload(vp_ctx *c, const u8 *m, int rows)
 }
 
 /* one new picture: the frame's tiles scaled to the screen with linear filtering, subtitles on top */
-static void gpu_draw(vp_ctx *c, int slot, double pts)
+static int gpu_draw(vp_ctx *c, int slot, double pts)
 {
-    C3D_FrameBegin(0);   /* waits until the last frame is drawn (textures free); no extra VBlank wait */
+    /* Do not block input/APT polling on a busy GPU. The caller retains the queue
+     * and the previous GPU source slot until this succeeds. */
+    if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return 0;
     {   /* linear frame -> tiled texture by the GPU's transfer engine (no CPU copy), queued ahead of
          * this frame's drawing. A frame narrower than the texture first gets its rows spread to the
          * texture's width (TextureCopy with an output gap), as DisplayTransfer needs equal widths. */
@@ -1025,6 +1060,7 @@ static void gpu_draw(vp_ctx *c, int slot, double pts)
         }
     }
     C3D_FrameEnd(0);
+    return 1;
 }
 static void clear_top(int scr_w)
 {
@@ -1121,23 +1157,61 @@ static int ask_minute(int cur_min, int dur_min)
     return atoi(buf);
 }
 
-static void do_seek(vp_ctx *c, double target)
+static int gpu_idle(vp_ctx *c)
+{
+    if (!c->gpu_ok) return 1;
+    for (int i = 0; i < 200; i++) {
+        if (C3D_FrameBegin(C3D_FRAME_NONBLOCK)) { C3D_FrameEnd(0); return 1; }
+        svcSleepThread(10000000);
+    }
+    return 0;
+}
+
+static int do_seek(vp_ctx *c, double target)
 {
     if (target < 0) target = 0;
-    c->seek_req = 1;
-    for (int i = 0; i < 300 && !(c->decoder_parked && c->audio_parked); i++) svcSleepThread(10000000);
+    if (c->seek_serial == 0x7fffffff) c->seek_serial = 0;
+    int request = ++c->seek_serial;
+    __atomic_store_n(&c->seek_req, request, __ATOMIC_RELEASE);
+    int interrupted_reader = 0, parked = 0;
+    for (int i = 0; i < 500; i++) {
+        int reader = __atomic_load_n(&c->reader_parked, __ATOMIC_ACQUIRE) == request;
+        int decoder = __atomic_load_n(&c->decoder_parked, __ATOMIC_ACQUIRE) == request;
+        int audio = c->aidx < 0 || __atomic_load_n(&c->audio_parked, __ATOMIC_ACQUIRE) == request;
+        if (reader && decoder && audio) { parked = 1; break; }
+        if (i == 30 && !reader) { interrupted_reader = 1; vp_net_abort = 1; }
+        if (vp_quit_req || __atomic_load_n(&c->fatal, __ATOMIC_ACQUIRE)) break;
+        svcSleepThread(10000000);
+    }
+    if (!parked || !gpu_idle(c)) {
+        vp_log("seek: worker/GPU did not park; refusing unsafe reset");
+        return -1; /* caller stops playback; never clear live queues */
+    }
+    vp_net_abort = 0;
     double audio_start = -1e9;
-    int mem = seek_in_memory(c, target, &audio_start);
+    int mem = !interrupted_reader && seek_in_memory(c, target, &audio_start);
     if (!mem) {
-        vp_net_abort = 1;                 /* unblock a reader waiting on the network */
-        for (int i = 0; i < 300 && !(c->reader_parked && c->decoder_parked && c->audio_parked); i++) svcSleepThread(10000000);
-        vp_net_abort = 0;
         pq_clear(c, &c->vq); pq_clear(c, &c->aq);
         pq_clear(c, &c->pv); pq_clear(c, &c->pa);
         int64_t ts = (int64_t)((target + c->start_time) * AV_TIME_BASE);
+        vp_net_startup_begin(); /* bound network I/O during seek too */
         int r = avformat_seek_file(c->fmt, -1, INT64_MIN, ts, ts, 0);
-        if (r < 0) vp_log("seek failed (%d)", r);
-        pq_clear(c, &c->vq); pq_clear(c, &c->aq);
+        int aborted = vp_net_should_abort();
+        vp_net_startup_end();
+        if (r < 0 || aborted) { vp_log("seek failed (%d)", r); return -1; }
+        c->reader_eof = 0;
+        c->reader_err = 0;
+    }
+    /* Discard stale MVD reference frames only when every worker is parked.
+     * Initial resume has not fed MVD yet, so it needs no reinitialization. */
+    if (c->mvd_ok && !c->mvd_first) {
+        mvdstdExit();
+        c->mvd_ok = 0;
+        Result r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264,
+                              MVD_OUTPUT_BGR565, c->mvd_work_size, NULL);
+        if (r) { vp_log("seek: MVD reinitialization failed %08lx", r); return -1; }
+        c->mvd_ok = 1;
+        c->mvd_first = 1;
     }
     if (c->actx) avcodec_flush_buffers(c->actx);
     if (c->ndsp_ok) {
@@ -1165,10 +1239,10 @@ static void do_seek(vp_ctx *c, double target)
     c->audio_from = mem ? audio_start : -1e9;
     c->late = 0; c->catching_up = 0; c->skip_to_key = 0;
     c->drain = 0;
-    c->reader_eof = 0;
     c->decoder_done = 0;
     c->audio_started = 0;
-    c->seek_req = 0;
+    __atomic_store_n(&c->seek_req, 0, __ATOMIC_RELEASE);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ main entry */
@@ -1271,6 +1345,11 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             snprintf(err, errlen, "only available in %dx%d here - too big for the 3DS", c->vpar->width, c->vpar->height);
             goto out;
         }
+        if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { snprintf(err, errlen, "GPU init failed"); goto out; }
+        c->gpu_ok = 1;
+        if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { snprintf(err, errlen, "2D init failed"); goto out; }
+        c->c2d_ok = 1;
+        C2D_Prepare();
         if (video_setup(c)) { snprintf(err, errlen, "hardware video decoder unavailable"); goto out; }
     }
     if (c->aidx >= 0) {
@@ -1279,8 +1358,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         const AVCodec *ac = avcodec_find_decoder(st->codecpar->codec_id);
         if (ac) {
             c->actx = avcodec_alloc_context3(ac);
-            avcodec_parameters_to_context(c->actx, st->codecpar);
-            if (avcodec_open2(c->actx, ac, NULL) < 0) { avcodec_free_context(&c->actx); }
+            if (c->actx && (avcodec_parameters_to_context(c->actx, st->codecpar) < 0 ||
+                           avcodec_open2(c->actx, ac, NULL) < 0)) avcodec_free_context(&c->actx);
         }
         if (!c->actx) { vp_log("audio codec %s not supported - playing without sound", avcodec_get_name(st->codecpar->codec_id)); c->aidx = -1; }
     }
@@ -1293,6 +1372,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             c->aidx = -1;
         }
         c->aframe = av_frame_alloc();
+        if (!c->aframe) { snprintf(err, errlen, "audio frame allocation failed"); goto out; }
     }
     if (c->aidx >= 0) {
         Result nr = ndspInit();
@@ -1307,6 +1387,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             float mix[12] = { 1.0f, 1.0f };
             ndspChnSetMix(AUD_CH, mix);
             c->wbdata = linearAlloc(NBUF * BUF_FRAMES * 4);
+            if (!c->wbdata) { snprintf(err, errlen, "audio buffer allocation failed"); goto out; }
             for (int i = 0; i < NBUF; i++) {
                 memset(&c->wb[i], 0, sizeof c->wb[i]);
                 c->wb[i].data_pcm16 = c->wbdata + i * BUF_FRAMES * 2;
@@ -1334,18 +1415,19 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     gfxSetWide(c->scr_w > TOP_W);
     clear_top(c->scr_w);
     if (!c->gpu_ok) {
-        C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-        C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
-        C2D_Prepare();
-        /* (C2D_CreateScreenTarget is always 400 wide) */
-        c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-        if (c->target)
-            C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
-                GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
-                GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
-                GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+        if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { snprintf(err, errlen, "GPU init failed"); goto out; }
         c->gpu_ok = 1;
+        if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { snprintf(err, errlen, "2D init failed"); goto out; }
+        c->c2d_ok = 1;
+        C2D_Prepare();
     }
+    /* (C2D_CreateScreenTarget is always 400 wide) */
+    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!c->target) { snprintf(err, errlen, "GPU render target allocation failed"); goto out; }
+    C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
+        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     if (C3D_TexInit(&c->stex, 512, 128, GPU_RGBA8)) {
         C3D_TexSetFilter(&c->stex, GPU_NEAREST, GPU_NEAREST);
         memset(c->stex.data, 0, 512 * 128 * 4);
@@ -1368,6 +1450,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     int paused = 0, started = 0, lid_closed = 0;
     double skip_sum = 0;   /* L/R presses added up, not yet jumped */
     double stall_clock = -1; u64 stall_t = 0;   /* sound watchdog */
+    video_watchdog_t video_watch = {0};
+    u64 startup_video_t = 0;
     u64 skip_t = 0;        /* time of the last L/R press (0: none pending) */
     u64 end_wait = 0;
     u64 wall0 = 0;
@@ -1376,11 +1460,14 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     double kbps = 0;
     if (vp_start_at > 1 && (duration <= 0 || vp_start_at < duration - 2)) {   /* resume */
         vp_log("starting at %.0fs", vp_start_at);
-        do_seek(c, vp_start_at);
+        if (do_seek(c, vp_start_at)) { snprintf(err, errlen, "resume seek failed"); goto stop; }
         shown_pts = vp_start_at;
     }
     vp_start_at = 0;
     while (aptMainLoop()) {
+        if (__atomic_load_n(&c->fatal, __ATOMIC_ACQUIRE)) {
+            snprintf(err, errlen, "playback worker failed (memory or invalid decoder data)"); break;
+        }
         u64 it0 = svcGetSystemTick();
         c->loops++;
         hidScanInput();
@@ -1432,7 +1519,9 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             if (seek_tgt > duration - 1) seek_tgt = duration - 1;
             if (seek_tgt < 0) seek_tgt = 0;
             if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
-            do_seek(c, seek_tgt);
+            if (do_seek(c, seek_tgt)) { snprintf(err, errlen, "seek failed or worker stalled"); break; }
+            video_watch = (video_watchdog_t){0};
+            startup_video_t = 0;
             started = 0;
             shown_pts = seek_tgt;
         }
@@ -1460,7 +1549,9 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             else if (osGetTime() - stall_t > 1500) {
                 vp_log("sound stuck at %.1fs - restarting playback there", clock);
                 if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
-                do_seek(c, clock);
+                if (do_seek(c, clock)) { snprintf(err, errlen, "audio recovery seek failed"); break; }
+                video_watch = (video_watchdog_t){0};
+                startup_video_t = 0;
                 started = 0;
                 shown_pts = clock;
                 stall_t = osGetTime();
@@ -1477,20 +1568,26 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
 
         /* show the newest frame that is due (late frames are dropped) */
         if (started && c->vidx >= 0) {
-            int show = -1;
+            int show = -1, consume = 0;
             LightLock_Lock(&c->lock);
             label_queue(c, 2);
-            while (c->r_count > 1 && c->ring_pts[(c->r_head + 1) % c->nslot] <= clock + 0.02) {
-                c->r_head = (c->r_head + 1) % c->nslot;
-                c->r_count--;
-                label_queue(c, 2);
-                c->skipped++;          /* late frame dropped */
+            int skip = 0;
+            while (skip + 1 < c->r_count &&
+                   c->ring_pts[(c->r_head + skip + 1) % c->nslot] <= clock + 0.02) {
+                ++skip;
+                label_queue(c, skip + 2);
             }
-            if (c->r_count > 0 && (c->ring_pts[c->r_head] <= clock + 0.02 || c->ring_pts[c->r_head] < 0))
-                show = c->r_head;
+            if (skip < c->r_count) {
+                int slot = (c->r_head + skip) % c->nslot;
+                if (c->ring_pts[slot] <= clock + 0.02 || c->ring_pts[slot] < 0) {
+                    show = slot; consume = skip + 1;
+                }
+            }
             LightLock_Unlock(&c->lock);
             if (show >= 0) {
                 u64 b0 = svcGetSystemTick();
+                if (!gpu_draw(c, show, c->ring_pts[show] >= 0 ? c->ring_pts[show] : shown_pts))
+                    goto video_progress; /* leave all frames owned by the queue */
                 if (c->ring_pts[show] >= 0) c->late = started ? clock - c->ring_pts[show] : 0;
                 if (vp_debug && c->ring_pts[show] >= 0) {
                     double av = clock - c->ring_pts[show];
@@ -1498,7 +1595,6 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
                     if (!c->nav || av > c->av_max) c->av_max = av;
                     c->av_sum += av; c->nav++;
                 }
-                gpu_draw(c, show, c->ring_pts[show] >= 0 ? c->ring_pts[show] : shown_pts);
                 c->shown++;
                 {   /* frame counter for the bottom screen */
                     u32 h = c->ring_hash[show];
@@ -1508,14 +1604,41 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
                 }
                 if (c->ring_pts[show] >= 0) shown_pts = c->ring_pts[show];
                 LightLock_Lock(&c->lock);
-                c->r_head = (c->r_head + 1) % c->nslot;
-                c->r_count--;
+                c->r_head = (c->r_head + consume) % c->nslot;
+                c->r_count -= consume;
+                c->skipped += consume - 1;
                 LightLock_Unlock(&c->lock);
                 u64 bt = svcGetSystemTick() - b0;
                 c->blit_sum += bt; c->nblit++;
                 if (bt > c->blit_max) c->blit_max = bt;
             }
         } else if (c->vidx < 0) shown_pts = clock;
+
+video_progress:
+        /* A frame submission is progress, even for an intentionally still image.
+         * Require both elapsed time and a moving media clock, not a pixel hash. */
+        if (c->vidx >= 0) {
+            int queued, ring;
+            LightLock_Lock(&c->lock);
+            queued = c->vq.count; ring = c->r_count;
+            LightLock_Unlock(&c->lock);
+            int at_end = c->reader_eof && !queued && !ring &&
+                         duration > 0 && shown_pts >= duration - 3;
+            u64 watch_now = osGetTime();
+            if (video_watchdog_step(&video_watch, watch_now, clock, (unsigned)c->shown,
+                                    started && !paused && !lid_closed && !buffering && !at_end)) {
+                vp_log("video stalled: clock %.2f picture %.2f vq=%d ring=%d phase=%d frames=%d",
+                       clock, shown_pts, queued, ring, c->dphase, c->frames_out);
+                snprintf(err, errlen, "video stalled at %.1fs", shown_pts);
+                break; /* reopen through existing bounded server fallback, not an unsafe seek */
+            }
+            if (!started && !paused && !lid_closed && !vready && (queued || c->dphase)) {
+                if (!startup_video_t) startup_video_t = watch_now;
+                else if (watch_now - startup_video_t >= 20000) {
+                    snprintf(err, errlen, "video decoder failed to prebuffer"); break;
+                }
+            } else startup_video_t = 0;
+        }
 
         /* finished? Frames still queued when the sound has run out can never come due (the audio
          * clock stopped with it): after 2 s of that, end anyway instead of hanging */
@@ -1591,9 +1714,22 @@ stop:
     vp_log("stopping: threads");
     c->quit = 1;
     vp_net_abort = 1;
-    if (treader) { threadJoin(treader, U64_MAX); threadFree(treader); }
-    if (tdec) { threadJoin(tdec, U64_MAX); threadFree(tdec); }
-    if (taud) { threadJoin(taud, U64_MAX); threadFree(taud); }
+    if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
+    Thread workers[] = {treader, tdec, taud};
+    u64 stop_deadline = osGetTime() + 8000;
+    for (unsigned i = 0; i < sizeof workers / sizeof workers[0]; i++) {
+        if (!workers[i]) continue;
+        u64 now = osGetTime();
+        u64 remaining = now < stop_deadline ? (stop_deadline - now) * 1000000ULL : 0;
+        if (threadJoin(workers[i], remaining) != 0) {
+            /* A live worker still owns c, FFmpeg or MVD. Freeing them, reopening
+             * a player, or invoking normal destructors is unsafe. Exit the process
+             * as a last resort; a wedged system service can still require reboot. */
+            svcExitProcess();
+            for (;;) svcSleepThread(1000000000LL);
+        }
+        threadFree(workers[i]);
+    }
     vp_log("stopping: threads done");
 out:
     { const char *why = vp_net_startup_error(); if (why) snprintf(err, errlen, "%s", why); }
@@ -1618,15 +1754,20 @@ out:
         }
     if (c->wbdata) linearFree(c->wbdata);
     vp_log("stopping: gpu");
-    for (int i = 0; i < VRING; i++) if (c->ring[i]) linearFree(c->ring[i]);
-    if (c->stage) linearFree(c->stage);
+    if (!gpu_idle(c)) {
+        vp_log("fatal: GPU did not drain; exiting without freeing DMA buffers");
+        svcExitProcess();
+        for (;;) svcSleepThread(1000000000LL);
+    }
     if (c->gpu_ok) {
         for (int n = 0; n < c->ntx * c->nty; n++) if (c->rtex[n].data) C3D_TexDelete(&c->rtex[n]);
         if (c->stex_ok) C3D_TexDelete(&c->stex);
         if (c->target) C3D_RenderTargetDelete(c->target);
-        C2D_Fini();
+        if (c->c2d_ok) C2D_Fini();
         C3D_Fini();
     }
+    for (int i = 0; i < VRING; i++) if (c->ring[i]) linearFree(c->ring[i]);
+    if (c->stage) linearFree(c->stage);
     free(open_url);
     free(c);
     gfxSetScreenFormat(GFX_TOP, old_fmt);

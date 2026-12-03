@@ -1863,7 +1863,7 @@ int gui_stop(void)
     for (int i = 0; i < NJOBS; i++) {
         job_t *j = g_jobs[i];
         if (!j) continue;
-        if (j->th && R_SUCCEEDED(threadJoin(j->th, 3000000000ULL))) {
+        if (j->th && threadJoin(j->th, 3000000000ULL) == 0) {
             threadFree(j->th);
             job_free(j);
             g_jobs[i] = NULL;

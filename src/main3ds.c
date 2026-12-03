@@ -15,6 +15,8 @@
 #include <stdarg.h>
 #include <malloc.h>
 #include <sys/stat.h>
+#include <math.h>
+#include <errno.h>
 #include "net.h"
 #include "scrape.h"
 #include "subs.h"
@@ -361,8 +363,12 @@ static void load_config(void)
     if (!found) strcpy(g_sub_lang, "en"); /* old hardcoded choices were not site-verified */
 }
 
+static int positions_wait_idle(unsigned ms);
 void load_history(void)
 {
+    /* On interface switching, the in-memory history is authoritative if the
+     * SD writer has not finished. Never replace it with an older snapshot. */
+    if (!positions_wait_idle(2000)) return;
     g_nhist = 0;
     FILE *f = fopen(DIR "/history.txt", "r");
     if (!f) return;
@@ -380,6 +386,7 @@ void load_history(void)
         snprintf(h->ep, sizeof h->ep, "%s", t1);
         snprintf(h->title, sizeof h->title, "%s", t2);
         h->cover[0] = 0;
+        h->pos = 0;
         utf8_fix(h->title, sizeof h->title);
     }
     fclose(f);
@@ -400,7 +407,7 @@ void load_history(void)
     while (fgets(l, sizeof l, f)) {
         char key[160], ep[16];
         double pos;
-        if (sscanf(l, "%159[^\t]\t%15[^\t]\t%lf", key, ep, &pos) != 3 || pos < 0) continue;
+        if (sscanf(l, "%159[^\t]\t%15[^\t]\t%lf", key, ep, &pos) != 3 || !isfinite(pos) || pos < 0) continue;
         for (int i = 0; i < g_nhist; i++)
             if (!strcmp(g_hist[i].key, key) && !strcmp(g_hist[i].ep, ep)) {
                 g_hist[i].pos = pos;
@@ -410,20 +417,116 @@ void load_history(void)
     fclose(f);
 }
 
-static void save_positions(void)
+typedef struct {
+    int count;
+    struct { char key[160], ep[16]; double pos; } rows[HIST_MAX];
+} positions_snapshot;
+static Thread g_positions_thread;
+static LightLock g_positions_lock;
+static CondVar g_positions_cv;
+static positions_snapshot *g_positions_pending;
+static int g_positions_busy, g_positions_stop;
+
+static void positions_write(const positions_snapshot *s)
 {
     FILE *f = fopen(DIR "/positions.tmp", "w");
     if (!f) return;
-    for (int i = 0; i < g_nhist; i++)
-        if (g_hist[i].pos > 3)
-            fprintf(f, "%s\t%s\t%.0f\n", g_hist[i].key, g_hist[i].ep, g_hist[i].pos);
-    if (fclose(f) != 0) return;
-    remove(DIR "/positions.bak");
-    rename(DIR "/positions.txt", DIR "/positions.bak");
+    int ok = 1;
+    for (int i = 0; i < s->count; i++)
+        if (s->rows[i].pos > 3 &&
+            fprintf(f, "%s\t%s\t%.0f\n", s->rows[i].key, s->rows[i].ep, s->rows[i].pos) < 0)
+            ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) { remove(DIR "/positions.tmp"); return; }
+    /* If only the backup survived a previous interruption, do not delete it
+     * before the new primary exists. A single worker owns these paths. */
+    struct stat st;
+    if (stat(DIR "/positions.txt", &st) == 0) {
+        remove(DIR "/positions.bak");
+        if (rename(DIR "/positions.txt", DIR "/positions.bak") != 0) return;
+    } else if (errno != ENOENT) return;
     if (rename(DIR "/positions.tmp", DIR "/positions.txt") == 0)
         remove(DIR "/positions.bak");
     else
         rename(DIR "/positions.bak", DIR "/positions.txt");
+}
+
+static void positions_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        LightLock_Lock(&g_positions_lock);
+        while (!g_positions_pending && !g_positions_stop)
+            CondVar_WaitTimeout(&g_positions_cv, &g_positions_lock, 1000000000LL);
+        positions_snapshot *s = g_positions_pending;
+        g_positions_pending = NULL;
+        if (!s && g_positions_stop) { LightLock_Unlock(&g_positions_lock); return; }
+        g_positions_busy = 1;
+        LightLock_Unlock(&g_positions_lock);
+        positions_write(s);
+        free(s);
+        LightLock_Lock(&g_positions_lock);
+        g_positions_busy = 0;
+        LightLock_Unlock(&g_positions_lock);
+    }
+}
+
+static int positions_wait_idle(unsigned ms)
+{
+    if (!g_positions_thread) return 1;
+    u64 deadline = osGetTime() + ms;
+    for (;;) {
+        LightLock_Lock(&g_positions_lock);
+        int idle = !g_positions_pending && !g_positions_busy;
+        LightLock_Unlock(&g_positions_lock);
+        if (idle) return 1;
+        if (osGetTime() >= deadline) return 0;
+        svcSleepThread(10000000);
+    }
+}
+
+static void save_positions(void)
+{
+    positions_snapshot *s = calloc(1, sizeof *s);
+    if (!s) return;
+    s->count = g_nhist;
+    for (int i = 0; i < s->count; i++) {
+        snprintf(s->rows[i].key, sizeof s->rows[i].key, "%s", g_hist[i].key);
+        snprintf(s->rows[i].ep, sizeof s->rows[i].ep, "%s", g_hist[i].ep);
+        s->rows[i].pos = g_hist[i].pos;
+    }
+    if (!g_positions_thread) {
+        LightLock_Init(&g_positions_lock);
+        CondVar_Init(&g_positions_cv);
+        s32 prio = 0x30;
+        svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+        g_positions_thread = threadCreate(positions_worker, NULL, 32 * 1024,
+                                           prio < 0x3e ? prio + 2 : 0x3f, -2, false);
+        if (!g_positions_thread) { free(s); return; }
+    }
+    LightLock_Lock(&g_positions_lock);
+    positions_snapshot *old = g_positions_pending;
+    g_positions_pending = s;
+    CondVar_Broadcast(&g_positions_cv);
+    LightLock_Unlock(&g_positions_lock);
+    free(old); /* replaced pending snapshot was never taken by the worker */
+}
+
+static void positions_shutdown(void)
+{
+    if (!g_positions_thread) return;
+    LightLock_Lock(&g_positions_lock);
+    g_positions_stop = 1;
+    CondVar_Broadcast(&g_positions_cv);
+    LightLock_Unlock(&g_positions_lock);
+    if (threadJoin(g_positions_thread, 5000000000ULL) != 0) {
+        /* A stuck SD service must not race normal libc/FS shutdown. The last
+         * committed snapshot/backup remains intact as far as the FS permits. */
+        svcExitProcess();
+        for (;;) svcSleepThread(1000000000LL);
+    }
+    threadFree(g_positions_thread);
+    g_positions_thread = NULL;
 }
 
 void save_history(void)
@@ -562,7 +665,7 @@ static void checkpoint(double pos, int done)
     int i = hist_find(&g_show);
     if (i < 0 || strcmp(g_hist[i].ep, g_checkpoint_ep)) return;
     if (done) pos = 0;
-    else if (pos <= 3 || (g_dur > 0 && pos >= g_dur - 15)) return;
+    else if (!isfinite(pos) || pos <= 3 || (g_dur > 0 && pos >= g_dur - 15)) return;
     g_hist[i].pos = pos;
     save_positions();
     g_last_checkpoint = osGetTime();
@@ -1235,6 +1338,13 @@ int main(int argc, char **argv)
     if (g_gui == 0) consoles_init();
     logf_("exit: interface left\n");
     int busy_threads = gui_stop();
+    positions_shutdown();
+    if (busy_threads) {
+        /* A timed-out UI/image worker may still be using curl, SOC or the
+         * logging file. Never tear those services down beneath it. */
+        svcExitProcess();
+        for (;;) svcSleepThread(1000000000LL);
+    }
 
     subs_free(&g_subs);
     free(g_res); free(g_eps); ani_sources_free(g_src, g_nsrc > 0 ? g_nsrc : 0);
