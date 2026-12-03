@@ -17,12 +17,12 @@ cd "$SRC"
   --disable-everything --disable-programs --disable-doc --disable-avdevice --disable-postproc --disable-swscale \
   --disable-network --disable-pthreads --disable-w32threads --disable-os2threads --disable-asm --enable-inline-asm \
   --enable-vfp --enable-armv5te --enable-armv6 --disable-debug --disable-iconv --disable-zlib --disable-bzlib --disable-lzma \
-  --enable-avformat --enable-avcodec --enable-swresample --enable-avfilter \
+  --enable-avformat --enable-avcodec --enable-swresample --disable-avfilter \
   --enable-demuxer=hls,mpegts,mov,aac,mp3,flv,mpegtsraw \
   --enable-parser=h264,aac,aac_latm,mpegaudio \
   --enable-decoder=h264,aac,aac_latm,mp3,mp3float,opus \
-  --enable-protocol=file,crypto,data \
-  --enable-filter=aresample,aformat,anull,volume,atempo
+  --enable-protocol=file,crypto,data
+# Ani3DS uses libswresample directly and does not link libavfilter.
 # hook our curl-backed http/https protocol in
 grep -q pbnet libavformat/Makefile || sed -i 's/^OBJS-\$(CONFIG_FILE_PROTOCOL)  *+= file.o/&\nOBJS += pbnet.o/' libavformat/Makefile
 grep -q pbnet libavformat/Makefile || echo 'OBJS += pbnet.o' >> libavformat/Makefile
