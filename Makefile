@@ -60,6 +60,8 @@ linux-test:
 	$(OUT)/video-watchdog-test
 	gcc -O1 -g -Wall -Wextra -Itest/stubs -o $(OUT)/mvd-render-test test/test_mvd_render.c
 	$(OUT)/mvd-render-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/audio-prebuffer-test test/test_audio_prebuffer.c
+	$(OUT)/audio-prebuffer-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/avcc-test test/test_avcc.c
 	$(OUT)/avcc-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/http-range-test test/test_http_range.c

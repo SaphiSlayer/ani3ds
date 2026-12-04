@@ -16,6 +16,7 @@
 #include <curl/curl.h>
 #include "video_watchdog.h"
 #include "mvd_render.h"
+#include "audio_prebuffer.h"
 #include "avcc.h"
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -1131,12 +1132,14 @@ static void audio_thread(void *arg)
             svcSleepThread(3000000); continue;
         }
         __atomic_store_n(&c->audio_parked, 0, __ATOMIC_RELEASE);
-        if (!state_load(&c->key_wait) && audio_free_slots(c) >= 3 && audio_step(c)) continue;
-        LightLock_Lock(&c->lock);
-        int empty = !c->aq.count;
-        LightLock_Unlock(&c->lock);
-        if (state_load(&c->reader_eof) && empty && !state_load(&c->audio_done) &&
-            !state_load(&c->key_wait) && audio_free_slots(c) >= 3) {
+        if (!state_load(&c->key_wait) && audio_free_slots(c) >= AUDIO_PACKET_ROOM && audio_step(c)) continue;
+        if (state_load(&c->reader_eof) && !state_load(&c->audio_done) &&
+            !state_load(&c->key_wait) && audio_free_slots(c) >= AUDIO_PACKET_ROOM) {
+            /* The reader publishes EOF after queuing its last packet. */
+            LightLock_Lock(&c->lock);
+            int empty = !c->aq.count;
+            LightLock_Unlock(&c->lock);
+            if (!empty) continue;
             audio_decode(c, NULL); /* flush the last delayed audio frames */
             if (c->fill && !seek_pending(c) && !state_load(&c->quit)) audio_submit(c);
             if (!seek_pending(c) && !state_load(&c->quit)) state_store(&c->audio_done, 1);
@@ -1711,7 +1714,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         double first_pts = ready_frames ? c->ring_pts[c->r_head] : shown_pts;
         LightLock_Unlock(&c->lock);
         int vready = c->vidx < 0 || ready_frames >= 2 || state_load(&c->decoder_done);
-        int aready = c->aidx < 0 || audio_ahead(c) > 0.4 || state_load(&c->audio_done);
+        int aready = c->aidx < 0 || state_load(&c->audio_done) ||
+                     audio_prebuffer_ready(audio_free_slots(c), NBUF - 1, BUF_FRAMES, c->rate);
         if (!started && vready && aready && !paused) {
             started = 1;
             late_set(c, 0); /* decoder-owned catch-up flags were reset while parked */
