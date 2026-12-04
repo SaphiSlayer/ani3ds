@@ -19,6 +19,7 @@
 #include "img.h"
 #include "net.h"
 #include "overlay.h"
+#include "vp.h"
 
 int g_gui;
 
@@ -306,7 +307,7 @@ static int g_hsel;
 static scr_t g_hist_sy;
 
 /* settings tab */
-enum { ST_MODE, ST_SUBS, ST_LANG, ST_MAXQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
+enum { ST_MODE, ST_SUBS, ST_LANG, ST_MAXQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_LOG, ST_UI, ST_N };
 static int language_index(void)
 {
     for (int i = 0; i < g_nsite_langs; i++)
@@ -811,6 +812,12 @@ static void set_change(int i, int v)   /* v: option 0 / 1, or -1 / +1 for the si
         g_subsize = overlay_size();
         break;
     case ST_PICS: g_pics = v == 2 ? !g_pics : !v; img_enable(g_pics); break;
+    case ST_LOG:
+        if (app_set_logging(v == 2 ? !vp_debug : !v) < 0) {
+            toast("Could not open log.txt", 1);
+            return;
+        }
+        break;
     case ST_UI:   /* the classic text interface (SELECT there comes back) */
         if (v == 1 || v == 2) { g_ui_text = 1; g_switch = 1; save_config(); }
         return;
@@ -1189,9 +1196,10 @@ static void seg2(float x, float y, float w, const char *a, const char *b, int fi
 static void bot_settings(void)
 {
     static const char *const names[ST_N] = {
-        "Audio", "Subtitles", "Subtitle language", "Max quality", "Top screen", "Subtitle size", "Cover pictures", "Interface",
+        "Audio", "Subtitles", "Subtitle language", "Max quality", "Top screen",
+        "Subtitle size", "Cover pictures", "Debug logging", "Interface",
     };
-    float y = TAB_H + 8, rh = 25;
+    float y = TAB_H + 4, rh = 23;
     for (int i = 0; i < ST_N; i++, y += rh) {
         int f = i == g_ssel;
         if (f) gx_rrect(4, y - 2, BOT_W - 8, rh - 1, 8, RGB(C_PANEL));
@@ -1224,6 +1232,7 @@ static void bot_settings(void)
             break;
         }
         case ST_PICS: seg2(x, y, 62, "On", "Off", g_pics, i); break;
+        case ST_LOG: seg2(x, y, 62, "On", "Off", vp_debug, i); break;
         case ST_UI:
             seg2(x, y, 62, "Graphic", "Classic", 1, i);
             gx_text(14 + gx_text_w(names[i], S_BODY) + 6, y + 5, S_TINY, RGB(C_DIM), "SELECT");

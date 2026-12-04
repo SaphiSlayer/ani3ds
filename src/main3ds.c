@@ -100,39 +100,36 @@ static void present(void)
 
 static LightLock g_loglock;
 
-/* log.txt only (any thread) */
-/* links in log.txt are cut to host + file name: the log still shows which server and file it was,
- * but a shared log holds no working link (no token, no path). The debug file keeps them whole. */
-static void redact(const char *in, char *out, size_t cap)
+/* The GUI changes logging between playback sessions. Background jobs may still write. */
+int app_set_logging(int enabled)
 {
-    size_t n = 0;
-    while (*in && n + 1 < cap) {
-        if (vp_debug || (strncmp(in, "http://", 7) && strncmp(in, "https://", 8))) { out[n++] = *in++; continue; }
-        const char *h = strstr(in, "://") + 3, *e = h;
-        while (*e && !strchr(" \t\n\r\"'()<>", *e)) e++;          /* end of the link */
-        const char *p = h;
-        while (p < e && *p != '/' && *p != '?') p++;                 /* end of the host */
-        const char *q = p;
-        while (q < e && *q != '?' && *q != '#') q++;                 /* end of the path */
-        const char *f = q;
-        while (f > p && f[-1] != '/') f--;                            /* last path part */
-        int multi = f > p + 1;
-        n += snprintf(out + n, cap - n, "%.*s%s%.*s%s", (int)(p - in), in, multi ? "/\xe2\x80\xa6/" : (p < q ? "/" : ""),
-                      (int)(q - f), f, q < e ? "?(hidden)" : "");
-        if (n >= cap) n = cap - 1;
-        in = e;
+    if (enabled == vp_debug) return 0;
+    LightLock_Lock(&g_loglock);
+    if (enabled) {
+        g_logf = fopen(DIR "/log.txt", "w");
+        if (!g_logf) {
+            LightLock_Unlock(&g_loglock);
+            return -1;
+        }
+        fputs("ani3ds " VERSION " debug\n", g_logf);
+        fflush(g_logf);
+    } else {
+        fclose(g_logf);
+        g_logf = NULL;
     }
-    out[n] = 0;
+    vp_debug = enabled;
+    LightLock_Unlock(&g_loglock);
+    return 0;
 }
 
 static void log_put(const char *s)   /* to log.txt, under the lock */
 {
-    char r[700];
-    redact(s, r, sizeof r);
     LightLock_Lock(&g_loglock);
-    fputs(r, g_logf);
-    if (!r[0] || r[strlen(r) - 1] != '\n') fputc('\n', g_logf);
-    fflush(g_logf);
+    if (g_logf) {
+        fputs(s, g_logf);
+        if (!s[0] || s[strlen(s) - 1] != '\n') fputc('\n', g_logf);
+        fflush(g_logf);
+    }
     LightLock_Unlock(&g_loglock);
 }
 
@@ -143,7 +140,6 @@ void app_log(const char *fmt, ...)
     va_start(a, fmt);
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
-    if (!g_logf) return;
     log_put(b);
 }
 
@@ -154,7 +150,7 @@ static void logf_(const char *fmt, ...)
     va_start(a, fmt);
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
-    if (g_logf && b[0] && strcmp(b, "\n")) log_put(b);
+    if (b[0] && strcmp(b, "\n")) log_put(b);
     if (g_gui) return;   /* the graphical interface owns the screens (no console framebuffer) */
     consoleSelect(&bot);
     printf("%.118s", b);
@@ -335,8 +331,8 @@ void save_config(void)
 {
     FILE *f = fopen(DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\nsublang=%s\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
-            g_ui_text ? "text" : "gui", g_pics, vp_gain, g_sub_lang);
+    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\nsublang=%s\nlogging=%d\n",
+            g_mode, g_subs_on, g_maxq, g_wide, g_subsize, g_ui_text ? "text" : "gui", g_pics, vp_gain, g_sub_lang, vp_debug);
     fclose(f);
 }
 
@@ -345,6 +341,7 @@ static void load_config(void)
     FILE *f = fopen(DIR "/config.txt", "r");
     if (!f) return;
     char l[128];
+    int logging = 0;
     while (fgets(l, sizeof l, f)) {
         if (!strncmp(l, "mode=dub", 8)) strcpy(g_mode, "dub");
         if (!strncmp(l, "mode=sub", 8)) strcpy(g_mode, "sub");
@@ -361,8 +358,10 @@ static void load_config(void)
         if (!strncmp(l, "ui=gui", 6)) g_ui_text = 0;
         if (!strncmp(l, "pics=", 5)) g_pics = atoi(l + 5) != 0;
         if (!strncmp(l, "vol=", 4)) { int v = atoi(l + 4); vp_gain = v < 25 ? 25 : v > 400 ? 400 : v; }
+        if (!strncmp(l, "logging=", 8)) logging = atoi(l + 8) == 1;
     }
     fclose(f);
+    app_set_logging(logging);
     int found = 0;
     for (int i = 0; i < g_nsite_langs; i++)
         if (!strcasecmp(g_sub_lang, g_site_langs[i].lang)) { found = 1; break; }
@@ -696,7 +695,7 @@ static void cpu_config(void)
     if (f) fclose(f);
     Result r = -1;
     if (R_SUCCEEDED(ptmSysmInit())) { r = PTMSYSM_ConfigureNew3DSCPU(g_l2 ? 3 : 1); ptmSysmExit(); }
-    if (g_logf) { fprintf(g_logf, "cpu: 804MHz, L2 %s (r=%08lx)\n", g_l2 ? "on" : "off", r); fflush(g_logf); }
+    app_log("cpu: 804MHz, L2 %s (r=%08lx)", g_l2 ? "on" : "off", r);
 }
 static void cpu_hook(APT_HookType t, void *p)
 {
@@ -767,7 +766,7 @@ static void vp_status_cb(const char *title, const vp_state *st)
 /* may run on the player's network/decoder threads: file + buffer only, no console */
 static void vp_log_cb(const char *l)
 {
-    if (g_logf) log_put(l);
+    log_put(l);
     snprintf(g_lastlog, sizeof g_lastlog, "%.118s", l);
     g_lastlog_new = 1;
 }
@@ -904,7 +903,7 @@ int play_episode(int ei, char *msg, size_t msglen)
             if (k == -2) { logf_("checking more listed servers\n"); continue; }
             if (k < 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
             source_t *s = &g_src[k];
-            if (g_logf) {
+            if (vp_debug) {
                 app_log("server %s %s/%s %dp", s->track, s->provider, s->server, s->height);
                 app_log("stream %s", s->url);
                 app_log("referer %s origin %s", s->referer, s->origin);
@@ -1296,15 +1295,7 @@ int main(int argc, char **argv)
     mkdir("sdmc:/3ds", 0777);
     mkdir(DIR, 0777);
     romfsInit();
-    {   /* Diagnostics are opt-in. The debug marker enables log.txt for this launch. */
-        FILE *f = fopen(DIR "/debug", "r");
-        if (f) {
-            fclose(f);
-            vp_debug = 1;
-            g_logf = fopen(DIR "/log.txt", "w");
-            app_log("ani3ds " VERSION " debug");
-        }
-    }
+    load_config();
     static aptHookCookie cpu_cookie;
     cpu_config();
     aptHook(&cpu_cookie, cpu_hook, NULL);
@@ -1334,7 +1325,6 @@ int main(int argc, char **argv)
     u64 t0 = osGetTime();
     if (net_init("romfs:/ca-bundle")) printf("\x1b[31mnetwork init failed\x1b[0m\n");
     printf("ready (%.1fs)\n", (osGetTime() - t0) / 1000.0);
-    load_config();
     int checked = tls_check_run();
 
     while (!checked && !aptShouldClose()) {   /* the graphical or the classic interface, switchable in either */
@@ -1368,6 +1358,6 @@ int main(int argc, char **argv)
     romfsExit();
     gfxExit();
     app_log("exit: graphics released");
-    if (g_logf) fclose(g_logf);
+    app_set_logging(0);
     return 0;
 }

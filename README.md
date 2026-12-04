@@ -64,8 +64,8 @@ Or download `ani3ds.cia` from [Releases](https://github.com/affemitwaffe091/ani3
 - The app refuses streams larger than 1920x720
 
 ## Files on the SD card (`sdmc:/3ds/ani3ds/`)
-- `history.txt` (keyed on AniList ids like ani-cli; entries from 0.1.x are converted when you open them), `covers.txt` (the history's cover pictures, kept apart so `history.txt` keeps its format), `config.txt` (mode, subtitles, `maxq=`, `wide=`, `subsize=`, `ui=gui|text`, `pics=`, `vol=`), `log.txt` (links in it are shortened to host and file name, so a shared log contains no working stream link)
-- `debug` (empty file): verbose player log (decode times, A/V sync, network) with full links, for testing
+- `history.txt` holds watch history keyed by AniList ID, `covers.txt` holds cover URLs, and `config.txt` holds app preferences.
+- **Settings → Debug logging** is off by default. Turning it on writes decode timings, A/V sync, network details, and stream URLs to `log.txt`. A new log starts each time logging is enabled or the app starts with logging on.
 - `nol2` (empty file): run with the New 3DS L2 cache off
 
 ## Building
@@ -80,7 +80,7 @@ make linux-test # host builds of the scraper tests (build/t, build/th: home page
 
 ### GitHub Actions
 
-The build workflow compiles host tests and cross-compiles the player with devkitPro's Linux container, FFmpeg 5.1.10 (including the repository's custom HTTP protocol), makerom and bannertool. Open **Actions → Ani3DS build and tests**, select a successful run, and download the `ani3ds-<commit SHA>` artifact. It includes the CIA file, its checksum and toolchain package versions. The workflow builds only the CIA (no 3DSX). The workflow never creates releases. The CIA is required for hardware video decoding.
+The build workflow compiles host tests and cross-compiles the player with devkitPro's Linux container, FFmpeg pinned to commit `aea5ffd1d2d6d67f2557e38e9e7746b850f8f4bc` with the repository's custom HTTP protocol, makerom and bannertool. Open **Actions → Ani3DS build and tests**, select a successful run, and download the `ani3ds-<commit SHA>` artifact. It includes the CIA file, its checksum and toolchain package versions. The CIA is required for hardware video decoding.
 
 The workflow uses the container's Mozilla-based CA certificate bundle instead of a local NetSurf checkout. The container tag tracks devkitPro updates; build package versions are recorded for diagnostics. A successful build does not replace hardware testing.
 

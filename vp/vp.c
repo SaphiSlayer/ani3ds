@@ -1443,7 +1443,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
      * still get nearly all of the core, but can no longer delay a frame when the read-ahead fills */
     vp_net_set_priority(prio + 1);
     av_log_set_level(vp_debug ? AV_LOG_VERBOSE : AV_LOG_ERROR);
-    if (vp_debug) av_log_set_callback(vp_av_log_cb);
+    av_log_set_callback(vp_debug ? vp_av_log_cb : av_log_default_callback);
     u64 t_open = osGetTime();
 
     vp_net_pool_begin();
