@@ -90,7 +90,13 @@ static source_t *g_src;         /* servers of the current episode */
 static int g_nsrc;
 
 /* ------------------------------------------------------------ output */
-static void present(void) { gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank(); }
+static void present(void)
+{
+    if (aptShouldClose()) return;
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    gspWaitForVBlank();
+}
 
 static LightLock g_loglock;
 
@@ -958,6 +964,7 @@ int play_episode(int ei, char *msg, size_t msglen)
             checkpoint(g_pos, 0);
             vp_start_at = 0;
             vp_master_text = vp_master_url = NULL;
+            if (aptShouldClose()) return 0;
             if (g_gui) gui_resume();
             else consoleInit(GFX_TOP, &top);  /* the player owned the top screen */
             if (g_asleep) { g_woke = 1; g_pos = g_sleep_pos; }   /* stopped for sleep: continue where the lid closed */
@@ -1021,6 +1028,7 @@ static void episode_session(int ei)
     char msg[256];
     for (;;) {
         int r = play_episode(ei, msg, sizeof msg);
+        if (aptShouldClose()) return;
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X during playback: straight to next */
         bottom_on();
         static const char *opts[] = { "next", "replay", "previous", "select episode", "back to search" };
@@ -1329,14 +1337,13 @@ int main(int argc, char **argv)
     load_config();
     int checked = tls_check_run();
 
-    while (!checked) {   /* the graphical or the classic interface, switchable in either */
+    while (!checked && !aptShouldClose()) {   /* the graphical or the classic interface, switchable in either */
         int sw;
         if (g_ui_text) { consoles_init(); sw = home(); }
         else sw = gui_run();
         if (!sw) break;
     }
-    if (g_gui == 0) consoles_init();
-    logf_("exit: interface left\n");
+    app_log("exit: interface left");
     int busy_threads = gui_stop();
     positions_shutdown();
     if (busy_threads) {
@@ -1348,18 +1355,19 @@ int main(int argc, char **argv)
 
     subs_free(&g_subs);
     free(g_res); free(g_eps); ani_sources_free(g_src, g_nsrc > 0 ? g_nsrc : 0);
-    logf_("exit: net\n");
-    if (!busy_threads) net_exit();   /* a worker still in a download would use curl after cleanup */
-    logf_("exit: ac\n");
+    app_log("exit: net");
+    net_exit();
+    app_log("exit: ac");
     acExit();
     ptmuExit();
     sslcExit();
     if (g_bot_off) bottom_light(1);
-    logf_("exit: soc, gfx\n");
-    if (g_logf) fclose(g_logf);
+    app_log("exit: soc, gfx");
     socExit();
     free(socbuf);
     romfsExit();
     gfxExit();
+    app_log("exit: graphics released");
+    if (g_logf) fclose(g_logf);
     return 0;
 }

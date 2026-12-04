@@ -1995,9 +1995,11 @@ out:
     if (c->stage) linearFree(c->stage);
     free(open_url);
     free(c);
-    gfxSetScreenFormat(GFX_TOP, old_fmt);
-    gfxSetWide(false);
-    gfxSet3D(old_3d);
+    if (!aptShouldClose()) {
+        gfxSetScreenFormat(GFX_TOP, old_fmt);
+        gfxSetWide(false);
+        gfxSet3D(old_3d);
+    }
     if (err[0]) { vp_log("error: %s", err); ret = -1; }
     return ret;
 }

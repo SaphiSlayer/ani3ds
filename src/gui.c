@@ -780,6 +780,7 @@ static void play_selected(void)
     int ei = g_esel, r;
     for (;;) {
         r = play_episode(ei, msg, sizeof msg);
+        if (aptShouldClose()) return;
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X while playing: straight on */
         break;
     }
@@ -1781,13 +1782,10 @@ static int animate(void)
 void gui_suspend(void)
 {
     if (!g_gui) return;
-    C3D_FrameSync();      /* finish the last GPU frame before releasing its textures */
+    gx_fini();           /* target deletion drains the last GPU frame before we free its textures */
     info_drop_eps();
     img_drop_textures();
     img_trim(1u << 20);   /* the player buffers in the heap: keep only the newest 1 MB of downloads */
-    gspWaitForVBlank();
-    gspWaitForVBlank();
-    gx_fini();
 }
 
 void gui_resume(void)
@@ -1838,7 +1836,10 @@ int gui_run(void)
         if (job_poll()) g_dirty = 1;
         if (img_poll()) g_dirty = 1;
         touch(kd, kh, ku);
-        keys(kd & ~KEY_TOUCH, kh);
+        if (!aptShouldClose()) keys(kd & ~KEY_TOUCH, kh);
+        /* Either input path can enter the player's APT loop. A HOME close can
+         * come back here mid-iteration, after the GUI has given up its targets. */
+        if (aptShouldClose()) break;
         if (animate()) g_dirty = 1;
         info_tick();
         res_more_tick();
@@ -1848,10 +1849,8 @@ int gui_run(void)
     }
     net_log = old_log;
     aptUnhook(&cookie);
-    img_drop_textures();
-    gspWaitForVBlank();
-    gspWaitForVBlank();
     gx_fini();
+    img_drop_textures();
     g_gui = 0;
     return g_switch ? 1 : 0;
 }
