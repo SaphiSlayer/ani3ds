@@ -15,6 +15,7 @@
 #include <malloc.h>
 #include <curl/curl.h>
 #include "video_watchdog.h"
+#include "mvd_render.h"
 #include "avcc.h"
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -161,9 +162,11 @@ static void late_set(vp_ctx *c, double seconds)
     if (seconds < -60) seconds = -60;
     state_store(&c->late_ms, (int)(seconds * 1000));
 }
+enum { WORKER_FAILED = 1, MVD_STALLED };
+
 static void worker_fail(vp_ctx *c)
 {
-    __atomic_store_n(&c->fatal, 1, __ATOMIC_RELEASE);
+    state_store(&c->fatal, WORKER_FAILED);
 }
 static int seek_pending(vp_ctx *c)
 {
@@ -724,8 +727,9 @@ static void mvd_mark(vp_ctx *c)
     o[(h - 1) * w] = c->mark_value[2]; o[h * w - 1] = c->mark_value[3];
     mark_lines(c, 1);
 }
-static int mvd_written(vp_ctx *c)
+static int mvd_written(void *arg)
 {
+    vp_ctx *c = arg;
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
     mark_lines(c, 0);
     return o[0] != c->mark_value[0] || o[w - 1] != c->mark_value[1] ||
@@ -742,22 +746,28 @@ static int mvd_set_out(vp_ctx *c)
     }
     return 1;
 }
-/* ask MVD for a pending picture; 1 = one was written to mvd_out */
+static int render_interrupted(void *arg)
+{
+    vp_ctx *c = arg;
+    return state_load(&c->quit) || seek_pending(c) || state_load(&c->fatal);
+}
+
+/* Only a completed render may publish a ring slot. */
 static int mvd_render_one(vp_ctx *c)
 {
+    if (render_interrupted(c)) return 0;
     mvd_mark(c);
-    for (int spin = 0; spin < 500 && !state_load(&c->quit) && !seek_pending(c); spin++) {
-        Result r = mvdstdRenderVideoFrame(&c->cfg, false);   /* stock libctru refuses NULL (-1) */
-        if (mvd_written(c)) return 1;
-        if (r == MVD_STATUS_BUSY) { svcSleepThread(200000); continue; }
-        if (r != MVD_STATUS_OK && r != 0) {
-            c->last_rr = r;
-            if (c->render_fail++ < 5) vp_log("mvd render failed %08lx", r);
-            /* only a real MVD error (not libctru's -1..-3 argument errors) means scaling was refused */
-        }
-        return 0;
+    Result r = MVD_STATUS_BUSY;
+    int picture = mvd_poll_picture(&c->cfg, c, render_interrupted, mvd_written, &r);
+    if (render_interrupted(c)) return 0;
+    if (r == MVD_STATUS_BUSY) {
+        state_store(&c->fatal, MVD_STALLED);
+        vp_log("MVD render stayed busy; stopping before reusing its output slot");
+    } else if (r != MVD_STATUS_OK && r != 0) {
+        c->last_rr = r;
+        if (c->render_fail++ < 5) vp_log("mvd render failed %08lx", r);
     }
-    return 0;
+    return picture;
 }
 /* copy the picture in mvd_out into the display queue (waits for a free slot); 0 = quit/seek */
 static int mvd_emit(vp_ctx *c)
@@ -900,7 +910,7 @@ static void video_decode(vp_ctx *c, AVPacket *p)
         }
         c->drain = 0;
     }
-    if (state_load(&c->quit) || seek_pending(c)) return;
+    if (render_interrupted(c)) return;
     mvd_mark(c);
     state_store(&c->dphase, 4);
     if (!mvd_set_out(c)) return;
@@ -911,7 +921,12 @@ static void video_decode(vp_ctx *c, AVPacket *p)
     c->last_r = r;
     if (vp_debug && r == MVD_STATUS_INCOMPLETEPROCESSING)
         vp_log("mvd partial input: %lu of %lu bytes remain", (unsigned long)nal_out.remaining_size, (unsigned long)n);
-    if (c->mvd_first) r = mvdstdProcessVideoFrame(b, n, 0, NULL);
+    if (c->mvd_first && r != MVD_STATUS_BUSY) r = mvdstdProcessVideoFrame(b, n, 0, NULL);
+    if (r == MVD_STATUS_BUSY) {
+        state_store(&c->fatal, MVD_STALLED);
+        vp_log("MVD busy processing video input; stopping before buffer reuse");
+        return;
+    }
     c->mvd_first = 0;
     if (MVD_CHECKNALUPROC_SUCCESS(r)) {
         int64_t ts = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
@@ -1000,7 +1015,7 @@ static int reset_mvd(vp_ctx *c)
 static void decoder_thread(void *arg)
 {
     vp_ctx *c = arg;
-    while (!state_load(&c->quit)) {
+    while (!state_load(&c->quit) && !state_load(&c->fatal)) {
         int request = seek_pending(c);
         if (request) {
             __atomic_store_n(&c->decoder_parked, request, __ATOMIC_RELEASE);
@@ -1095,7 +1110,7 @@ static void decoder_thread(void *arg)
                         }
                         state_store(&c->dphase, 0);
                     }
-                    if (!seek_pending(c)) state_store(&c->decoder_done, 1);
+                    if (!render_interrupted(c)) state_store(&c->decoder_done, 1);
                 }
             }
             svcSleepThread(2000000);
@@ -1615,8 +1630,11 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     }
     vp_start_at = 0;
     while (aptMainLoop()) {
-        if (__atomic_load_n(&c->fatal, __ATOMIC_ACQUIRE)) {
-            snprintf(err, errlen, "playback worker failed (memory or invalid decoder data)"); break;
+        int failure = state_load(&c->fatal);
+        if (failure) {
+            snprintf(err, errlen, "%s", failure == MVD_STALLED ? "hardware video decoder stayed busy" :
+                     "playback worker failed (memory or invalid decoder data)");
+            break;
         }
         u64 it0 = svcGetSystemTick();
         c->loops++;

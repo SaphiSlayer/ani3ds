@@ -58,6 +58,8 @@ linux-test:
 	$(OUT)/source-pick-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/video-watchdog-test test/test_video_watchdog.c -lm
 	$(OUT)/video-watchdog-test
+	gcc -O1 -g -Wall -Wextra -Itest/stubs -o $(OUT)/mvd-render-test test/test_mvd_render.c
+	$(OUT)/mvd-render-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/avcc-test test/test_avcc.c
 	$(OUT)/avcc-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/http-range-test test/test_http_range.c
