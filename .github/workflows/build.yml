@@ -43,7 +43,7 @@ jobs:
       image: devkitpro/devkitarm:latest
     env:
       DEVKITPRO: /opt/devkitpro
-      FFMPEG_VERSION: '5.1.10'
+      FFMPEG_COMMIT: 'aea5ffd1d2d6d67f2557e38e9e7746b850f8f4bc'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,9 +72,12 @@ jobs:
           set -euxo pipefail
           mkdir -p "$RUNNER_TEMP/ani3ds-deps"
           cd "$RUNNER_TEMP/ani3ds-deps"
-          curl --fail --location --retry 3 -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
-          tar -xf ffmpeg.tar.xz
-          export FFMPEG_SRC="$PWD/ffmpeg-$FFMPEG_VERSION"
+          # Match the FFmpeg source used by the original on-device builds.
+          curl --fail --location --retry 3 -o ffmpeg.tar.gz "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/${FFMPEG_COMMIT}"
+          mkdir -p "ffmpeg-$FFMPEG_COMMIT"
+          tar -xzf ffmpeg.tar.gz --strip-components=1 -C "ffmpeg-$FFMPEG_COMMIT"
+          export FFMPEG_SRC="$PWD/ffmpeg-$FFMPEG_COMMIT"
+          printf 'FFmpeg commit: %s\n' "$FFMPEG_COMMIT" >> "$GITHUB_WORKSPACE/toolchain-versions.txt"
           export FFMPEG_OUT="$PWD/ffmpeg-3ds"
           export JOBS="$(nproc)"
           bash "$GITHUB_WORKSPACE/deps/build-ffmpeg.sh"
