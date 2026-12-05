@@ -302,7 +302,7 @@ int img_exit(void)
     int all = 1;
     for (int i = 0; i < NWORK; i++)
         if (g_th[i]) {
-            if (R_SUCCEEDED(threadJoin(g_th[i], 3000000000ULL))) threadFree(g_th[i]);
+            if (threadJoin(g_th[i], 3000000000ULL) == 0) threadFree(g_th[i]);
             else all = 0;   /* still in a download: leave it, the process ends anyway */
         }
     if (all)

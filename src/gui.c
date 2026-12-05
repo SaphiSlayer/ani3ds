@@ -19,6 +19,7 @@
 #include "img.h"
 #include "net.h"
 #include "overlay.h"
+#include "vp.h"
 
 int g_gui;
 
@@ -306,7 +307,7 @@ static int g_hsel;
 static scr_t g_hist_sy;
 
 /* settings tab */
-enum { ST_MODE, ST_SUBS, ST_LANG, ST_MAXQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
+enum { ST_MODE, ST_SUBS, ST_LANG, ST_MAXQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_LOG, ST_UI, ST_N };
 static int language_index(void)
 {
     for (int i = 0; i < g_nsite_langs; i++)
@@ -780,6 +781,7 @@ static void play_selected(void)
     int ei = g_esel, r;
     for (;;) {
         r = play_episode(ei, msg, sizeof msg);
+        if (aptShouldClose()) return;
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X while playing: straight on */
         break;
     }
@@ -810,6 +812,12 @@ static void set_change(int i, int v)   /* v: option 0 / 1, or -1 / +1 for the si
         g_subsize = overlay_size();
         break;
     case ST_PICS: g_pics = v == 2 ? !g_pics : !v; img_enable(g_pics); break;
+    case ST_LOG:
+        if (app_set_logging(v == 2 ? !vp_debug : !v) < 0) {
+            toast("Could not open log.txt", 1);
+            return;
+        }
+        break;
     case ST_UI:   /* the classic text interface (SELECT there comes back) */
         if (v == 1 || v == 2) { g_ui_text = 1; g_switch = 1; save_config(); }
         return;
@@ -1188,9 +1196,10 @@ static void seg2(float x, float y, float w, const char *a, const char *b, int fi
 static void bot_settings(void)
 {
     static const char *const names[ST_N] = {
-        "Audio", "Subtitles", "Subtitle language", "Max quality", "Top screen", "Subtitle size", "Cover pictures", "Interface",
+        "Audio", "Subtitles", "Subtitle language", "Max quality", "Top screen",
+        "Subtitle size", "Cover pictures", "Debug logging", "Interface",
     };
-    float y = TAB_H + 8, rh = 25;
+    float y = TAB_H + 4, rh = 23;
     for (int i = 0; i < ST_N; i++, y += rh) {
         int f = i == g_ssel;
         if (f) gx_rrect(4, y - 2, BOT_W - 8, rh - 1, 8, RGB(C_PANEL));
@@ -1223,6 +1232,7 @@ static void bot_settings(void)
             break;
         }
         case ST_PICS: seg2(x, y, 62, "On", "Off", g_pics, i); break;
+        case ST_LOG: seg2(x, y, 62, "On", "Off", vp_debug, i); break;
         case ST_UI:
             seg2(x, y, 62, "Graphic", "Classic", 1, i);
             gx_text(14 + gx_text_w(names[i], S_BODY) + 6, y + 5, S_TINY, RGB(C_DIM), "SELECT");
@@ -1781,13 +1791,10 @@ static int animate(void)
 void gui_suspend(void)
 {
     if (!g_gui) return;
-    C3D_FrameSync();      /* finish the last GPU frame before releasing its textures */
+    gx_fini();           /* target deletion drains the last GPU frame before we free its textures */
     info_drop_eps();
     img_drop_textures();
     img_trim(1u << 20);   /* the player buffers in the heap: keep only the newest 1 MB of downloads */
-    gspWaitForVBlank();
-    gspWaitForVBlank();
-    gx_fini();
 }
 
 void gui_resume(void)
@@ -1838,7 +1845,10 @@ int gui_run(void)
         if (job_poll()) g_dirty = 1;
         if (img_poll()) g_dirty = 1;
         touch(kd, kh, ku);
-        keys(kd & ~KEY_TOUCH, kh);
+        if (!aptShouldClose()) keys(kd & ~KEY_TOUCH, kh);
+        /* Either input path can enter the player's APT loop. A HOME close can
+         * come back here mid-iteration, after the GUI has given up its targets. */
+        if (aptShouldClose()) break;
         if (animate()) g_dirty = 1;
         info_tick();
         res_more_tick();
@@ -1848,10 +1858,8 @@ int gui_run(void)
     }
     net_log = old_log;
     aptUnhook(&cookie);
-    img_drop_textures();
-    gspWaitForVBlank();
-    gspWaitForVBlank();
     gx_fini();
+    img_drop_textures();
     g_gui = 0;
     return g_switch ? 1 : 0;
 }
@@ -1863,7 +1871,7 @@ int gui_stop(void)
     for (int i = 0; i < NJOBS; i++) {
         job_t *j = g_jobs[i];
         if (!j) continue;
-        if (j->th && R_SUCCEEDED(threadJoin(j->th, 3000000000ULL))) {
+        if (j->th && threadJoin(j->th, 3000000000ULL) == 0) {
             threadFree(j->th);
             job_free(j);
             g_jobs[i] = NULL;

@@ -4,14 +4,14 @@ DEVKITPRO ?= /opt/devkitpro
 PREFIX    := $(DEVKITPRO)/devkitARM/bin/arm-none-eabi-
 CC        := $(PREFIX)gcc
 TOOLS     := $(DEVKITPRO)/tools/bin
-MAKEROM   := /root/3ds-rc/tools/Project_CTR/makerom/bin/makerom
-BANNERTOOL:= /root/3ds-rc/player/fourthtube/resource/tools/bannertool
-FFMPEG    := /root/3ds-rc/player/ffmpeg-3ds
-CABUNDLE  := /root/3ds-rc/netsurf/upstream/netsurf/resources/ca-bundle
+MAKEROM   ?= /root/3ds-rc/tools/Project_CTR/makerom/bin/makerom
+BANNERTOOL?= /root/3ds-rc/player/fourthtube/resource/tools/bannertool
+FFMPEG    ?= /root/3ds-rc/player/ffmpeg-3ds
+CABUNDLE  ?= /root/3ds-rc/netsurf/upstream/netsurf/resources/ca-bundle
 OUT       := build
 
 ARCH      := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-CFLAGS    := -O2 -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEBUG -D_GNU_SOURCE \
+CFLAGS    := -std=gnu11 -O2 -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEBUG -D_GNU_SOURCE \
              -I$(DEVKITPRO)/libctru/include -I$(DEVKITPRO)/portlibs/3ds/include -Isrc -Ivp -I$(FFMPEG)/include \
              -Wall -Wno-unused-parameter -Wno-format-truncation
 LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,--wrap=mbedtls_ssl_handshake -Wl,-Map,$(OUT)/ani3ds.map \
@@ -24,7 +24,7 @@ vpath %.c src vp
 
 all: $(OUT)/ani3ds.3dsx $(OUT)/ani3ds.cia
 
-$(OUT)/%.o: %.c $(wildcard src/*.h) vp/vp.h
+$(OUT)/%.o: %.c $(wildcard src/*.h vp/*.h)
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -56,6 +56,16 @@ linux-test:
 	gcc -O1 -g -Wall -ffunction-sections -fdata-sections -Isrc -Wl,--gc-sections -o $(OUT)/source-pick-test test/test_source_pick.c src/scrape.c -lcurl
 	$(OUT)/net-retry-test
 	$(OUT)/source-pick-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/video-watchdog-test test/test_video_watchdog.c -lm
+	$(OUT)/video-watchdog-test
+	gcc -O1 -g -Wall -Wextra -Itest/stubs -o $(OUT)/mvd-render-test test/test_mvd_render.c
+	$(OUT)/mvd-render-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/audio-prebuffer-test test/test_audio_prebuffer.c
+	$(OUT)/audio-prebuffer-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/avcc-test test/test_avcc.c
+	$(OUT)/avcc-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/http-range-test test/test_http_range.c
+	$(OUT)/http-range-test
 
 clean:
 	rm -rf $(OUT)

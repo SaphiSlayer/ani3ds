@@ -13,6 +13,7 @@
 #include "pb.h"
 #include "vp.h"
 #include "net_retry.h"
+#include "http_range.h"
 
 #define RING_SIZE   (1536 * 1024)
 #define SKIP_MAX    (384 * 1024)     /* forward seeks shorter than this just read ahead */
@@ -27,6 +28,7 @@ typedef struct {
     int64_t pos;                  /* stream offset of ring read position */
     int64_t req_start;            /* offset the current request started at */
     int64_t size;                 /* total size or -1 */
+    int64_t response_size;        /* only committed after valid final response headers */
     int64_t drop;                 /* bytes to throw away: a resumed request the server answered from the start */
     long status;
     volatile int stop, done, headers, ranged;
@@ -110,9 +112,16 @@ static size_t on_write(char *d, size_t sz, size_t n, void *u)
     vstream *s = u;
     size_t total = sz * n, done = 0;
     LightLock_Lock(&s->lock);
+    /* Redirect/error bodies are not media. A malformed range must never
+     * enter the compressed stream, even if curl calls WRITE before failing. */
+    if (s->err) { LightLock_Unlock(&s->lock); return 0; }
+    if (!s->headers || (s->status != 200 && s->status != 206)) {
+        LightLock_Unlock(&s->lock);
+        return total;
+    }
     while (done < total) {
         if (s->drop > 0) {
-            size_t k = (size_t)s->drop < total - done ? (size_t)s->drop : total - done;
+            size_t k = (uint64_t)s->drop < total - done ? (size_t)s->drop : total - done;
             s->drop -= k; done += k;
             continue;
         }
@@ -141,19 +150,30 @@ static size_t on_header(char *d, size_t sz, size_t n, void *u)
     LightLock_Lock(&s->lock);
     if (len > 5 && !strncmp(d, "HTTP/", 5)) {
         const char *sp = memchr(d, ' ', len);
-        s->status = sp ? strtol(sp + 1, NULL, 10) : 0;
-    } else if (len > 15 && !strncasecmp(d, "Content-Range:", 14)) {
-        const char *sl = memchr(d, '/', len);
-        if (sl && sl[1] != '*') s->size = strtoll(sl + 1, NULL, 10);
-        s->ranged = 1;
+        s->status = 0;
+        if (sp && d + len - sp >= 4 &&
+            sp[1] >= '0' && sp[1] <= '9' && sp[2] >= '0' && sp[2] <= '9' &&
+            sp[3] >= '0' && sp[3] <= '9')
+            s->status = (sp[1] - '0') * 100 + (sp[2] - '0') * 10 + sp[3] - '0';
+        s->ranged = 0;
+        s->response_size = -1;
+        s->headers = 0;
+    } else if (len > 14 && !strncasecmp(d, "Content-Range:", 14) && s->status == 206) {
+        s->ranged = http_range_parse(d + 14, len - 14, s->req_start, &s->response_size);
     } else if (len > 15 && !strncasecmp(d, "Content-Length:", 15) && s->status == 200) {
-        s->size = s->req_start + strtoll(d + 15, NULL, 10);
-    } else if (len <= 2 && s->status >= 200 && s->status < 300) {
-        /* end of the final header block */
-        if (s->status == 200 && s->req_start > 0 && !s->ranged) {
-            /* the server ignored the Range header: skip what was already read */
-            s->drop = s->req_start;
-            if (s->size >= 0) s->size -= s->req_start;
+        if (!http_length_parse(d + 15, len - 15, &s->response_size))
+            s->response_size = -1;
+    } else if (len <= 2 && (s->status == 200 || s->status == 206) && !s->headers) {
+        if (s->status == 206 && !s->ranged) {
+            s->err = CURLE_RANGE_ERROR;
+            snprintf(s->errbuf, sizeof s->errbuf, "invalid or mismatched HTTP Content-Range");
+        } else if (s->status == 200 && s->response_size >= 0 && s->req_start > s->response_size) {
+            s->err = CURLE_RANGE_ERROR;
+            snprintf(s->errbuf, sizeof s->errbuf, "HTTP response shorter than resume offset");
+        } else {
+            if (s->response_size >= 0 || s->status == 200) s->size = s->response_size;
+            if (s->status == 200 && s->req_start > 0)
+                s->drop = s->req_start; /* ignored Range: discard exactly the prefix */
         }
         s->headers = 1;
         CondVar_Broadcast(&s->cv);
@@ -177,6 +197,9 @@ static void dl_thread(void *arg)
     }
     pb_curl_prepare(e);
     curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
+#if LIBCURL_VERSION_NUM >= 0x073600
+    curl_easy_setopt(e, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+#endif
     curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, transfer_progress);
     curl_easy_setopt(e, CURLOPT_XFERINFODATA, s);
     curl_easy_setopt(e, CURLOPT_URL, s->url);
@@ -210,12 +233,19 @@ static void dl_thread(void *arg)
         curl_easy_getinfo(e, CURLINFO_NUM_CONNECTS, &new_connections);
         vp_log("net connections=%ld HTTP %ld curl %d", new_connections, code, (int)rc);
     }
-    release_handle(e, rc == CURLE_OK && code < 400 && !s->stop);
+    LightLock_Lock(&s->lock);
+    int healthy = rc == CURLE_OK && (code == 200 || code == 206) &&
+                  !s->stop && !s->err && !s->drop;
+    LightLock_Unlock(&s->lock);
+    release_handle(e, healthy);
     curl_slist_free_all(hl);
     LightLock_Lock(&s->lock);
     if (!s->stop) {
-        if (rc != CURLE_OK) s->err = (int)rc;
-        else if (code >= 400) s->err = (int)code;
+        if (!s->err) {
+            if (rc != CURLE_OK) s->err = (int)rc;
+            else if (code != 200 && code != 206) s->err = code ? (int)code : CURLE_GOT_NOTHING;
+            else if (s->drop > 0) s->err = CURLE_RANGE_ERROR;
+        }
         if (s->err && !s->errbuf[0]) snprintf(s->errbuf, sizeof s->errbuf, "HTTP %ld", code);
     }
     if (code) s->status = code;
@@ -231,6 +261,7 @@ static int start_request(vstream *s, int64_t off)
     s->pos = s->req_start = off;
     s->stop = s->done = s->headers = s->err = 0;
     s->drop = 0; s->ranged = 0;
+    s->response_size = -1;
     s->status = 0;
     s->errbuf[0] = 0;
     s->th = threadCreate(dl_thread, s, 48 * 1024, g_net_prio, -2, false);
@@ -250,7 +281,12 @@ static void stop_request(vstream *s)
     s->stop = 1;
     CondVar_Broadcast(&s->cv);
     LightLock_Unlock(&s->lock);
-    threadJoin(s->th, U64_MAX);
+    /* This can also run on the main thread during open/close. If curl cannot
+     * cancel a request, never free its live callback/ring state. */
+    if (threadJoin(s->th, 15000000000ULL) != 0) {
+        svcExitProcess();
+        for (;;) svcSleepThread(1000000000LL);
+    }
     threadFree(s->th);
     s->th = NULL;
 }
@@ -264,7 +300,7 @@ static int wait_headers(vstream *s)
     int st = s->status, err = s->err;
     LightLock_Unlock(&s->lock);
     if (vp_net_should_abort()) return -1;
-    if (err || st >= 400 || st == 0) return -5;
+    if (err || (st != 200 && st != 206)) return -5;
     return 0;
 }
 
@@ -323,6 +359,7 @@ int pbnet_open(const char *url, void **handle, int64_t *size)
 
 int pbnet_read(void *h, unsigned char *buf, int n)
 {
+    if (n <= 0) return 0;
     vstream *s = h;
     LightLock_Lock(&s->lock);
     u64 retry_start = 0;
@@ -367,7 +404,12 @@ int pbnet_read(void *h, unsigned char *buf, int n)
 int64_t pbnet_seek(void *h, int64_t pos)
 {
     vstream *s = h;
-    if (pos == s->pos) return pos;
+    if (pos < 0) return -22;
+    LightLock_Lock(&s->lock);
+    int same = pos == s->pos && !s->err;
+    LightLock_Unlock(&s->lock);
+    if (same) return pos;
+    int64_t old_pos = s->pos;
     if (pos > s->pos && pos - s->pos <= SKIP_MAX) {
         unsigned char tmp[4096];
         while (s->pos < pos) {
@@ -380,14 +422,27 @@ int64_t pbnet_seek(void *h, int64_t pos)
     if (s->size >= 0 && pos >= s->size) {
         s->rpos = s->fill = 0;
         s->pos = pos;
-        s->done = 1;
+        s->err = 0;
+        s->done = s->headers = 1;
         return pos;
     }
     vp_net_stats.seeks++;
-    if (start_request(s, pos) || wait_headers(s)) return -5;
-    if (pos > 0 && s->status == 200) {
-        vp_log("server does not support seeking: %.200s", s->url);
-        return -38;   /* AVERROR(ENOSYS) */
+    int failed = start_request(s, pos) || wait_headers(s);
+    LightLock_Lock(&s->lock);
+    int unsupported = !failed && pos > 0 && s->status == 200;
+    LightLock_Unlock(&s->lock);
+    if (failed || unsupported) {
+        if (unsupported) vp_log("server does not support seeking: %.200s", s->url);
+        stop_request(s);
+        /* The caller still believes it is at its old logical offset. Do not
+         * hand it media from the failed seek or leave a download running. */
+        LightLock_Lock(&s->lock);
+        s->pos = old_pos;
+        s->rpos = s->fill = 0;
+        s->err = CURLE_RANGE_ERROR;
+        s->done = s->headers = 1;
+        LightLock_Unlock(&s->lock);
+        return unsupported ? -38 : -5;
     }
     return pos;
 }

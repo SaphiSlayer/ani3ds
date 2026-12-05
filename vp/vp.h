@@ -39,13 +39,13 @@ typedef struct {
     /* subtitle mask for pts: 400 x rows bytes (high nibble text, low nibble outline coverage 0-15); *changed when it differs */
     const u8 *(*sub_mask)(double pts, int *rows, int *changed);
 } vp_ui;
-extern volatile int vp_quit_req;
+extern volatile int vp_quit_req;            /* set from tick to stop playback */
 void vp_net_pool_begin(void);
 void vp_net_pool_end(void);
 extern const char *vp_master_text;
 extern const char *vp_master_url;
 extern int vp_max_h;                        /* hls: prefer the largest variant up to this height (default 480) */
-extern int vp_debug;                        /* verbose ffmpeg + network logging */            /* set (e.g. from tick) to leave vp_play like B does */
+extern int vp_debug;                        /* verbose FFmpeg and network logging */
 void vp_set_ui(const vp_ui *ui);
 
 /* Blocking: plays fullscreen on the top screen until B, the end, or an error.

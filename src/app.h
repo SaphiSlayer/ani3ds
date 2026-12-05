@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "scrape.h"
 
-#define VERSION "0.3.1"
+#define VERSION "0.3.2"
 #define HIST_MAX 40
 
 /* key: "al:<anilist>:<miruro id>", "mi:<miruro id>", or a 0.1.x hianime slug */
@@ -24,6 +24,7 @@ extern int g_ui_text;       /* classic text interface instead of the graphical o
 extern int g_pics;          /* cover pictures in the graphical interface */
 void save_config(void);
 void bottom_light(int on);
+int app_set_logging(int enabled);
 
 /* history */
 void load_history(void);
