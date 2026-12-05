@@ -168,7 +168,12 @@ static const slot_t play_slots[] = { { S_SUBS, 4 }, { S_WIDE, 6 }, { S_SUBSIZE, 
 
 static int g_switch_ui;   /* SELECT in the classic interface: every screen backs out, home() switches */
 
-void bottom_light(int on)
+static Thread backlight_thread;
+static LightEvent backlight_request;
+static int backlight_on, backlight_stop;
+static int playback_config_dirty;
+
+static void set_bottom_light(int on)
 {
     if (R_FAILED(gspLcdInit())) return;
     if (on) GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
@@ -176,17 +181,36 @@ void bottom_light(int on)
     gspLcdExit();
 }
 
-static void apply_setting(int id)
+static void backlight_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        LightEvent_Wait(&backlight_request);
+        int stopping = __atomic_load_n(&backlight_stop, __ATOMIC_ACQUIRE);
+        set_bottom_light(__atomic_load_n(&backlight_on, __ATOMIC_ACQUIRE));
+        if (stopping) return;
+    }
+}
+
+void bottom_light(int on)
+{
+    if (!backlight_thread) { set_bottom_light(on); return; }
+    __atomic_store_n(&backlight_on, on, __ATOMIC_RELEASE);
+    LightEvent_Signal(&backlight_request);
+}
+
+static void apply_setting(int id, int during_playback)
 {
     switch (id) {
     case S_MODE: strcpy(g_mode, strcmp(g_mode, "sub") ? "sub" : "dub"); break;
     case S_SUBS: g_subs_on = !g_subs_on; break;
     case S_MAXQ: g_maxq = g_maxq == 480 ? 720 : 480; break;
     case S_WIDE: g_wide = !g_wide; break;
-    case S_SCREEN: g_bot_off = !g_bot_off; bottom_light(!g_bot_off); break;
+    case S_SCREEN: g_bot_off = !g_bot_off; bottom_light(!g_bot_off); return;
     case S_SUBSIZE: g_subsize = 100; overlay_set_size(100); break;   /* the "reset" button */
     }
-    save_config();
+    if (during_playback) playback_config_dirty = 1;
+    else save_config();
 }
 
 /* setting under the touched point, or -1: the nearest drawn setting within one text row
@@ -649,7 +673,7 @@ static u32 wait_keys(void)
         if (k & KEY_SELECT) { g_switch_ui = 1; return KEY_B | KEY_START; }   /* graphical interface */
         if ((k & KEY_TOUCH) && *g_help) {
             int id = touched_slot(menu_slots, NSLOTS(menu_slots));
-            if (id >= 0) { apply_setting(id); bottom_help(g_help); return KEY_TOUCH; }   /* callers redraw */
+            if (id >= 0) { apply_setting(id, 0); bottom_help(g_help); return KEY_TOUCH; }   /* callers redraw */
             k &= ~KEY_TOUCH;
         }
         if (k) return k;
@@ -732,17 +756,18 @@ static int wait_wifi(int secs)
 
 static void vp_status_cb(const char *title, const vp_state *st)
 {
-    consoleSelect(&bot);
-    if (g_lastlog_new) {   /* newest player log line, above the status lines */
-        g_lastlog_new = 0;
-        printf("\x1b[5;1H\x1b[0J%s", g_lastlog);
-    }
     int p = (int)st->pos, d = (int)st->dur;
     g_dur = st->dur;
     if ((!st->buffering || st->pos > 0) && !g_asleep && (st->pos > 0 || g_pos < 3)) {
         g_pos = st->pos;
         if (!st->buffering && st->pos > 3 &&
             osGetTime() - g_last_checkpoint > 30000) checkpoint(g_pos, 0);
+    }
+    if (g_bot_off) return;
+    consoleSelect(&bot);
+    if (g_lastlog_new) {
+        g_lastlog_new = 0;
+        printf("\x1b[5;1H\x1b[0J%s", g_lastlog);
     }
     consoleSelect(&setc);   /* status on the lower part, touch settings under it */
     printf("\x1b[1;1H\x1b[2K\x1b[33mframes/s  drawn %2d  new %2d  decoded %2d%s\x1b[0m",
@@ -760,7 +785,10 @@ static void vp_status_cb(const char *title, const vp_state *st)
     consoleSelect(&setc);   /* volume under the touch settings, like the subtitle size */
     printf("\x1b[11;1H\x1b[2K  %-14s%3d%%  \x1b[2mZL - / ZR +\x1b[0m", "Volume", vp_gain);
     consoleSelect(&top);
-    gfxFlushBuffers();
+    /* The video GPU owns the top screen. Only flush the console's RGB565 buffer. */
+    u16 width, height;
+    u8 *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &width, &height);
+    GSPGPU_FlushDataCache(fb, width * height * 2);
 }
 
 /* may run on the player's network/decoder threads: file + buffer only, no console */
@@ -787,16 +815,16 @@ static void vp_overlay_cb(u16 *fb, double pts)
 
 static void vp_tick_cb(u32 k, double pts)
 {
-    if (k & KEY_Y) { g_subs_on = !g_subs_on; save_config(); }
+    if (k & KEY_Y) { g_subs_on = !g_subs_on; playback_config_dirty = 1; }
     if (k & (KEY_DUP | KEY_DDOWN)) {   /* subtitle size in 25 % steps */
         overlay_set_size(g_subsize + (k & KEY_DUP ? 25 : -25));
         g_subsize = overlay_size();
-        save_config();
+        playback_config_dirty = 1;
     }
     if (k & (KEY_ZL | KEY_ZR)) {   /* volume in 25 % steps, up to 4x for quiet videos */
         int v = vp_gain + (k & KEY_ZR ? 25 : -25);
         vp_gain = v < 25 ? 25 : v > 400 ? 400 : v;
-        save_config();
+        playback_config_dirty = 1;
         static char vt[2][24];   /* a new pointer each time, so the overlay redraws it */
         static int vi;
         vi ^= 1;
@@ -805,10 +833,10 @@ static void vp_tick_cb(u32 k, double pts)
         g_vol_until = osGetTime() + 1500;
     }
     if (k & KEY_X) { g_next_req = 1; vp_quit_req = 1; }
-    if (k & KEY_SELECT) apply_setting(S_SCREEN);
+    if (k & KEY_SELECT) apply_setting(S_SCREEN, 1);
     if (k & KEY_TOUCH) {
         int id = touched_slot(play_slots, NSLOTS(play_slots));
-        if (id >= 0) apply_setting(id);
+        if (id >= 0) apply_setting(id, 1);
         if (id == S_WIDE) { g_reopen = 1; vp_quit_req = 1; }   /* reopened at the same spot */
     }
 }
@@ -959,6 +987,10 @@ int play_episode(int ei, char *msg, size_t msglen)
             g_playing = 1;
             int r = vp_play(s->url, s->referer, title, perr, sizeof perr);
             g_playing = 0;
+            if (playback_config_dirty) {
+                playback_config_dirty = 0;
+                save_config();
+            }
             if (g_pos > resume + 3) started = 1;
             checkpoint(g_pos, 0);
             vp_start_at = 0;
@@ -1290,6 +1322,11 @@ int tls_check_run(void);
 int main(int argc, char **argv)
 {
     gfxInitDefault();
+    LightEvent_Init(&backlight_request, RESET_ONESHOT);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    backlight_thread = threadCreate(backlight_worker, NULL, 16 * 1024,
+                                   prio < 0x3f ? prio + 1 : prio, -2, false);
     LightLock_Init(&g_loglock);
     consoles_init();
     mkdir("sdmc:/3ds", 0777);
@@ -1351,7 +1388,17 @@ int main(int argc, char **argv)
     acExit();
     ptmuExit();
     sslcExit();
-    if (g_bot_off) bottom_light(1);
+    aptUnhook(&cpu_cookie);
+    if (backlight_thread) {
+        __atomic_store_n(&backlight_on, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&backlight_stop, 1, __ATOMIC_RELEASE);
+        LightEvent_Signal(&backlight_request);
+        if (threadJoin(backlight_thread, 2000000000ULL) != 0) {
+            svcExitProcess();
+            for (;;) svcSleepThread(1000000000LL);
+        }
+        threadFree(backlight_thread);
+    } else if (g_bot_off) bottom_light(1);
     app_log("exit: soc, gfx");
     socExit();
     free(socbuf);

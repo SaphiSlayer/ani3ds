@@ -58,6 +58,10 @@ linux-test:
 	$(OUT)/source-pick-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/video-watchdog-test test/test_video_watchdog.c -lm
 	$(OUT)/video-watchdog-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/playback-sync-test test/test_playback_sync.c -lm
+	$(OUT)/playback-sync-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/h264-access-test test/test_h264_access.c
+	$(OUT)/h264-access-test
 	gcc -O1 -g -Wall -Wextra -Itest/stubs -o $(OUT)/mvd-render-test test/test_mvd_render.c
 	$(OUT)/mvd-render-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/audio-prebuffer-test test/test_audio_prebuffer.c
