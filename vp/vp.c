@@ -105,6 +105,8 @@ typedef struct {
     int pic_w, pic_h;           /* the picture inside the decoded frame (MVD may shrink it) */
     u8 *mvd_in; size_t mvd_in_cap;
     u8 *mvd_out;
+    u8 *mvd_render_buffer[2];   /* alternate private DMA targets across render calls */
+    unsigned mvd_render_index, mvd_busy_output;
     u16 mark_value[4];
     unsigned mark_serial;
     MVDSTD_Config cfg;
@@ -656,10 +658,18 @@ static int video_setup(vp_ctx *c)
     for (c->tw[0] = 8; c->tw[0] < c->ow; c->tw[0] <<= 1) ;
     for (c->th[0] = 8; c->th[0] < c->oh; c->th[0] <<= 1) ;
     c->nslot = 0;
+    size_t frame_bytes = (size_t)c->ow * c->oh * 2;
+    for (unsigned i = 0; i < 2; i++) {
+        c->mvd_render_buffer[i] = linearAlloc(frame_bytes + 4096);
+        if (!c->mvd_render_buffer[i]) {
+            vp_log("no linear memory for MVD render buffers");
+            return -1;
+        }
+    }
     /* frames in linear memory: MVD decodes straight into the next free one and the GPU's transfer
      * engine reads them (+4 KB: a tile transfer may read a little past the last row) */
     for (int i = 0; i < VRING; i++) {
-        c->ring[i] = linearAlloc(c->ow * c->oh * 2 + 4096);
+        c->ring[i] = linearAlloc(frame_bytes + 4096);
         if (!c->ring[i]) break;
         c->nslot++;
     }
@@ -795,7 +805,6 @@ static void mvd_target(vp_ctx *c)
 }
 static void mvd_mark(vp_ctx *c)
 {
-    mvd_target(c);
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
     /* Different, rotating sentinels prevent a legitimate still/letterboxed
      * picture with four identical corner colors from being counted as no output. */
@@ -808,13 +817,16 @@ static void mvd_mark(vp_ctx *c)
     o[(h - 1) * w] = c->mark_value[2]; o[h * w - 1] = c->mark_value[3];
     mark_lines(c, 1);
 }
-static int mvd_written(void *arg)
+static int mvd_written(void *arg, int busy)
 {
     vp_ctx *c = arg;
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
     mark_lines(c, 0);
-    return o[0] != c->mark_value[0] || o[w - 1] != c->mark_value[1] ||
-           o[(h - 1) * w] != c->mark_value[2] || o[h * w - 1] != c->mark_value[3];
+    int end_left = o[(h - 1) * w] != c->mark_value[2];
+    int end_right = o[h * w - 1] != c->mark_value[3];
+    /* While BUSY, a write to the beginning alone can be partial. */
+    if (busy) return end_left && end_right;
+    return end_left || end_right || o[0] != c->mark_value[0] || o[w - 1] != c->mark_value[1];
 }
 static int mvd_set_out(vp_ctx *c)
 {
@@ -833,15 +845,45 @@ static int render_interrupted(void *arg)
     return state_load(&c->quit) || seek_pending(c) || state_load(&c->fatal);
 }
 
-/* Only a completed render may publish a ring slot. */
+/* Core-2-Extreme's player configures each destination once, then polls the
+ * render command without resetting it. Stock libctru's helper calls
+ * MVDSTD_SetConfig again on every nonblocking retry. */
+extern Handle mvdstdHandle;
+
+static Result mvd_render_step(void *arg)
+{
+    (void)arg;
+    u32 *cmd = getThreadCommandBuffer();
+    cmd[0] = IPC_MakeHeader(0x9, 1, 2);
+    cmd[1] = 0;
+    cmd[2] = IPC_Desc_SharedHandles(1);
+    cmd[3] = CUR_PROCESS_HANDLE;
+    Result r = svcSendSyncRequest(mvdstdHandle);
+    return R_FAILED(r) ? r : (Result)cmd[1];
+}
+
 static int mvd_render_one(vp_ctx *c)
 {
     if (render_interrupted(c)) return 0;
+    mvd_target(c);
+    u8 *dst = c->mvd_out;
+    c->mvd_render_index ^= 1;
+    c->mvd_out = c->mvd_render_buffer[c->mvd_render_index];
     mvd_mark(c);
+    if (!mvd_set_out(c)) return 0;
     Result r = MVD_STATUS_BUSY;
-    int picture = mvd_poll_picture(&c->cfg, c, render_interrupted, mvd_written, &r);
+    int picture = mvd_poll_picture(c, render_interrupted, mvd_render_step, mvd_written, &r);
     if (render_interrupted(c)) return 0;
-    if (r == MVD_STATUS_BUSY) {
+    if (picture) {
+        /* Publish a CPU copy. The GPU never reads the MVD's private target
+         * when the service reports BUSY after writing output. */
+        size_t bytes = (size_t)c->src_w * c->src_h * 2;
+        svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, (u32)c->mvd_out, bytes);
+        memcpy(dst, c->mvd_out, bytes);
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)dst, bytes);
+        c->mvd_out = dst;
+        if (r == MVD_STATUS_BUSY) c->mvd_busy_output++;
+    } else if (r == MVD_STATUS_BUSY) {
         state_store(&c->fatal, MVD_STALLED);
         vp_log("MVD render stayed busy; stopping before reusing its output slot");
     } else if (r != MVD_STATUS_OK && r != 0) {
@@ -1029,6 +1071,7 @@ static void video_decode(vp_ctx *c, AVPacket *p)
             worker_fail(c);
             return;
         }
+        mvd_target(c);
         mvd_mark(c);
         state_store(&c->dphase, 4);
         if (!mvd_set_out(c)) return;
@@ -1069,7 +1112,7 @@ static void video_decode(vp_ctx *c, AVPacket *p)
             static int warned;
             if (warned++ < 5) vp_log("mvd: frame rejected %08lx", r);
         }
-        if (mvd_written(c)) {
+        if (mvd_written(c, 0)) {
             c->n_proc_out++;
             c->drain = 1;
             if (!mvd_emit(c)) return;
@@ -1080,7 +1123,11 @@ static void video_decode(vp_ctx *c, AVPacket *p)
     c->mvd_first = 0;
     if (accepted && timestamp_queued && !c->drain && !render_interrupted(c)) {
         state_store(&c->dphase, 5);
-        if (mvd_render_one(c)) { c->n_render_out++; mvd_emit(c); }
+        if (mvd_render_one(c)) {
+            c->n_render_out++;
+            c->drain = 1;
+            mvd_emit(c);
+        }
     }
 }
 
@@ -2103,8 +2150,9 @@ video_progress:
             LightLock_Lock(&c->lock);
             int pending_pts = c->npts;
             LightLock_Unlock(&c->lock);
-            vp_log("dbg4: mvd pictures: %d while processing, %d by render, %d drained; submitted=%u partial=%u calls=%d pending pts=%d",
-                   c->n_proc_out, c->n_render_out, c->n_drain_out, c->submitted_pictures, c->partial_packets, c->nproc, pending_pts);
+            vp_log("dbg4: mvd pictures: %d while processing, %d by render, %d drained; submitted=%u partial=%u calls=%d pending pts=%d busy output=%u",
+                   c->n_proc_out, c->n_render_out, c->n_drain_out, c->submitted_pictures, c->partial_packets,
+                   c->nproc, pending_pts, c->mvd_busy_output);
             vp_log("dbg6: frame copy n=%d avg %.1f max %.1f ms | packet decode n=%d avg %.1f max %.1f ms",
                    c->ncp, c->ncp ? c->cp_sum / tms / c->ncp : 0, c->cp_max / tms,
                    c->ndec, c->ndec ? c->dec_sum / tms / c->ndec : 0, c->dec_max / tms);
@@ -2190,6 +2238,8 @@ out:
         threadFree(cleanup);
     }
     if (c->mvd_in) linearFree(c->mvd_in);
+    for (unsigned i = 0; i < 2; i++)
+        if (c->mvd_render_buffer[i]) linearFree(c->mvd_render_buffer[i]);
     if (vp_debug && c->nsig == SIG_N)
         for (int i = 0; i < SIG_N; i++) {
             char h[40];
