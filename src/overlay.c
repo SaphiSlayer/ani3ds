@@ -70,28 +70,45 @@ static const u32 *glyph_hi(unsigned char ch)
     return g_hi[ch];
 }
 
-/* text coverage of one glyph into the mask (high nibble), gs x gs pixels at x0, y0 */
-static void put_char(int x0, int y0, unsigned char ch, int gs)
+/* Cache the coverage of repeated glyphs at a size. Resizing should scale
+ * each distinct glyph once, even when the current cue wraps across lines. */
+static const u8 *glyph_coverage(unsigned char ch, int gs)
 {
-    if (gs == 8) {   /* 100 %: the plain console font, pixel for pixel */
+    enum { MIN_GLYPH = 8 * OVERLAY_MIN_PCT / 100, MAX_GLYPH = 8 * MAX_PCT / 100 };
+    static u8 coverage[MAX_GLYPH - MIN_GLYPH + 1][256][MAX_GLYPH * MAX_GLYPH];
+    static u8 ready[MAX_GLYPH - MIN_GLYPH + 1][256];
+    int size_index = gs - MIN_GLYPH;
+    u8 *glyph = coverage[size_index][ch];
+    if (ready[size_index][ch]) return glyph;
+
+    if (gs == 8) {
         const u8 *g = default_font_bin + ch * 8;
         for (int y = 0; y < 8; y++)
             for (int x = 0; x < 8; x++)
-                if (g[y] & (0x80 >> x) && x0 + x >= 0 && x0 + x < W && y0 + y < MASK_H) g_mask[y0 + y][x0 + x] = 0xF0;
-        return;
-    }
-    const u32 *h = glyph_hi(ch);
-    for (int y = 0; y < gs; y++) {
-        int ya = y * 32 / gs, yb = (y + 1) * 32 / gs;
-        for (int x = 0; x < gs; x++) {
-            int xa = x * 32 / gs, xb = (x + 1) * 32 / gs, n = 0;
-            u32 m = (xb - xa >= 32 ? 0xFFFFFFFFu : ((1u << (xb - xa)) - 1) << (32 - xb));
-            for (int yy = ya; yy < yb; yy++) n += __builtin_popcount(h[yy] & m);
-            int cov = (n * 15 + (yb - ya) * (xb - xa) / 2) / ((yb - ya) * (xb - xa));
-            int xx = x0 + x, yy = y0 + y;
-            if (cov && xx >= 0 && xx < W && yy < MASK_H) g_mask[yy][xx] = cov << 4;
+                glyph[y * 8 + x] = (g[y] & (0x80 >> x)) ? 0xF0 : 0;
+    } else {
+        const u32 *h = glyph_hi(ch);
+        for (int y = 0; y < gs; y++) {
+            int ya = y * 32 / gs, yb = (y + 1) * 32 / gs;
+            for (int x = 0; x < gs; x++) {
+                int xa = x * 32 / gs, xb = (x + 1) * 32 / gs, hits = 0;
+                u32 mask = ((1u << (xb - xa)) - 1) << (32 - xb);
+                for (int yy = ya; yy < yb; yy++) hits += __builtin_popcount(h[yy] & mask);
+                int area = (yb - ya) * (xb - xa);
+                glyph[y * gs + x] = ((hits * 15 + area / 2) / area) << 4;
+            }
         }
     }
+    ready[size_index][ch] = 1;
+    return glyph;
+}
+
+static void put_char(int x0, int y0, unsigned char ch, int gs)
+{
+    const u8 *glyph = glyph_coverage(ch, gs);
+    /* build() puts non-overlapping glyph squares fully inside the mask. */
+    for (int y = 0; y < gs; y++)
+        memcpy(g_mask[y0 + y] + x0, glyph + y * gs, gs);
 }
 
 /* outline: the strongest text coverage in the 3x3 neighbourhood, into the low nibble */
