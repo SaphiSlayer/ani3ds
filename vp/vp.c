@@ -120,6 +120,8 @@ typedef struct {
     /* audio */
     AVCodecContext *actx;
     SwrContext *swr;
+    AVChannelLayout swr_layout;
+    int swr_rate, swr_format;
     AVFrame *aframe;
     int rate;
     ndspWaveBuf wb[NBUF];
@@ -132,7 +134,7 @@ typedef struct {
     int key_wait;               /* after a seek: audio waits until the video's first keyframe is known */
     double audio_from;          /* ... and audio before that keyframe is dropped (< -1e8: off) */
     double last_end_pts;
-    int ndsp_ok, audio_started;
+    int ndsp_ok, audio_timed;
     int dphase;                     /* atomic: decoder phase and watchdog */
     int frames_out;                 /* atomic: decoder increments, main observes */
     int render_fail, nproc, npkt_v, shown, skipped;
@@ -383,40 +385,54 @@ static void audio_reclaim(vp_ctx *c)
         c->q_head = (c->q_head + 1) % NBUF;
 }
 static int audio_queued(vp_ctx *c) { return (c->q_tail - c->q_head + NBUF) % NBUF; }
-static double audio_clock(vp_ctx *c)
+typedef struct {
+    double clock, ahead;
+    int free_slots, pending;
+} audio_playhead;
+
+static audio_playhead audio_position(vp_ctx *c)
 {
     LightLock_Lock(&c->lock);
     audio_reclaim(c);
-    double t;
-    if (c->q_head == c->q_tail) t = c->last_end_pts;
-    else {
-        /* Sequence and sample position are published asynchronously by NDSP.
-         * Use only a consistent observation of a presently submitted buffer.
-         * A stale sequence at a buffer boundary must not advance the clock. */
-        t = c->clock_last;
+    int queued = audio_queued(c);
+    audio_playhead position = {
+        .clock = queued ? c->clock_last : c->last_end_pts,
+        .free_slots = NBUF - 1 - queued,
+        .pending = queued != 0,
+    };
+    if (queued) {
+        /* Like Video Player for 3DS, count actual PCM still queued. Resolve
+         * the playing buffer by NDSP sequence, so a partially played buffer
+         * and the QUEUED -> PLAYING transition cannot count twice. */
         u16 seq = ndspChnGetWaveBufSeq(AUD_CH);
         u32 pos = ndspChnGetSamplePos(AUD_CH);
+        int playing = -1;
         if (seq && seq == ndspChnGetWaveBufSeq(AUD_CH)) {
             for (int i = c->q_head; i != c->q_tail; i = (i + 1) % NBUF) {
                 if (c->wb[i].sequence_id == seq && pos <= c->wb[i].nsamples) {
-                    t = c->wb_pts[i] + (double)pos / c->rate;
+                    playing = i;
                     break;
                 }
             }
         }
+        unsigned remaining = 0;
+        for (int i = playing >= 0 ? playing : c->q_head; i != c->q_tail; i = (i + 1) % NBUF)
+            remaining += c->wb[i].nsamples;
+        if (playing >= 0) {
+            remaining -= pos;
+            /* Use the playing buffer's endpoint. Later buffers may cross
+             * a timestamp discontinuity while these samples are sounding. */
+            unsigned left = c->wb[playing].nsamples - pos;
+            double end = c->wb_pts[playing] + (double)c->wb[playing].nsamples / c->rate;
+            position.clock = end - (double)left / c->rate;
+        }
+        position.ahead = (double)remaining / c->rate;
     }
-    if (t < c->clock_last && c->clock_last - t < 0.25) t = c->clock_last;   /* jitter, not a seek */
-    c->clock_last = t;
+    if (position.clock < c->clock_last && c->clock_last - position.clock < 0.25)
+        position.clock = c->clock_last;
+    c->clock_last = position.clock;
     LightLock_Unlock(&c->lock);
-    return t;
-}
-static double audio_ahead(vp_ctx *c)
-{
-    LightLock_Lock(&c->lock);
-    audio_reclaim(c);
-    double s = audio_queued(c) * (double)BUF_FRAMES / c->rate;
-    LightLock_Unlock(&c->lock);
-    return s;
+    return position;
 }
 static int audio_free_slots(vp_ctx *c)
 {
@@ -470,24 +486,70 @@ static void audio_write(vp_ctx *c, const s16 *pcm, int frames)
         if (c->fill == BUF_FRAMES) audio_submit(c);
     }
 }
+/* A stream header may describe only the AAC core rate. The decoded frame
+ * carries the actual PCM rate (including SBR) and channel layout. */
+static int audio_configure(vp_ctx *c, const AVFrame *f)
+{
+    int rate = f->sample_rate > 0 ? f->sample_rate : c->actx->sample_rate;
+    const AVChannelLayout *layout = f->ch_layout.nb_channels ? &f->ch_layout : &c->actx->ch_layout;
+    if (c->swr && rate == c->swr_rate && f->format == c->swr_format &&
+        !av_channel_layout_compare(layout, &c->swr_layout)) return 1;
+
+    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    swr_free(&c->swr);
+    av_channel_layout_uninit(&c->swr_layout);
+    if (av_channel_layout_copy(&c->swr_layout, layout) < 0 ||
+        swr_alloc_set_opts2(&c->swr, &stereo, AV_SAMPLE_FMT_S16, c->rate,
+                            &c->swr_layout, f->format, rate, 0, NULL) < 0 ||
+        swr_init(c->swr) < 0) {
+        vp_log("audio resampler setup failed");
+        worker_fail(c);
+        return 0;
+    }
+    c->swr_rate = rate;
+    c->swr_format = f->format;
+    c->audio_timed = 0;
+    if (vp_debug) vp_log("audio PCM: decoded %d Hz, DSP %d Hz, channels %d", rate, c->rate, layout->nb_channels);
+    return 1;
+}
+
+static void audio_convert(vp_ctx *c, const AVFrame *f)
+{
+    if (!c->swr) return;
+    int samples = f ? f->nb_samples : 0;
+    int maxout = swr_get_out_samples(c->swr, samples);
+    if (maxout < 0 || (size_t)maxout > (SIZE_MAX - 64) / 4) { worker_fail(c); return; }
+    if (!maxout) return;
+    s16 *tmp = malloc((size_t)maxout * 4 + 64);
+    if (!tmp) { worker_fail(c); return; }
+    uint8_t *outp[1] = { (uint8_t *)tmp };
+    const uint8_t **in = f ? (const uint8_t **)f->extended_data : NULL;
+    int got = swr_convert(c->swr, outp, maxout, in, samples);
+    if (got > 0) audio_write(c, tmp, got);
+    else if (got < 0) worker_fail(c);
+    free(tmp);
+}
+
 static void audio_decode(vp_ctx *c, AVPacket *p)
 {
     if (avcodec_send_packet(c->actx, p) < 0) return;
-    while (avcodec_receive_frame(c->actx, c->aframe) == 0) {
+    while (!state_load(&c->quit) && !seek_pending(c) && !state_load(&c->fatal) &&
+           avcodec_receive_frame(c->actx, c->aframe) == 0) {
         AVFrame *f = c->aframe;
+        if (!audio_configure(c, f)) return;
         int64_t ts = f->best_effort_timestamp;
         if (ts != AV_NOPTS_VALUE) {
-            double t = ts * c->atb - c->start_time;
-            if (fabs(t - c->next_apts) > 0.15) { audio_submit(c); c->next_apts = t; }
+            double delayed = (double)swr_get_delay(c->swr, c->rate) / c->rate;
+            double t = ts * c->atb - c->start_time - delayed;
+            /* Anchor the first real PCM and re-anchor at timestamp gaps.
+             * Small rounding jitter stays on the continuous sample clock. */
+            if (!c->audio_timed || fabs(t - c->next_apts) > 0.02) {
+                audio_submit(c);
+                c->next_apts = t;
+                c->audio_timed = 1;
+            }
         }
-        int maxout = swr_get_out_samples(c->swr, f->nb_samples);
-        if (maxout < 0 || (size_t)maxout > (SIZE_MAX - 64) / 4) { worker_fail(c); return; }
-        s16 *tmp = malloc((size_t)maxout * 4 + 64);
-        if (!tmp) { worker_fail(c); return; }
-        uint8_t *outp[1] = { (uint8_t *)tmp };
-        int got = swr_convert(c->swr, outp, maxout, (const uint8_t **)f->extended_data, f->nb_samples);
-        if (got > 0) audio_write(c, tmp, got);
-        free(tmp);
+        audio_convert(c, f);
     }
 }
 
@@ -1228,7 +1290,7 @@ static void decoder_thread(void *arg)
 static void audio_thread(void *arg)
 {
     vp_ctx *c = arg;
-    while (!state_load(&c->quit)) {
+    while (!state_load(&c->quit) && !state_load(&c->fatal)) {
         int request = seek_pending(c);
         if (request) {
             __atomic_store_n(&c->audio_parked, request, __ATOMIC_RELEASE);
@@ -1244,6 +1306,8 @@ static void audio_thread(void *arg)
             LightLock_Unlock(&c->lock);
             if (!empty) continue;
             audio_decode(c, NULL); /* flush the last delayed audio frames */
+            if (!seek_pending(c) && !state_load(&c->quit) && !state_load(&c->fatal))
+                audio_convert(c, NULL);
             if (c->fill && !seek_pending(c) && !state_load(&c->quit)) audio_submit(c);
             if (!seek_pending(c) && !state_load(&c->quit)) state_store(&c->audio_done, 1);
         }
@@ -1505,7 +1569,7 @@ static int do_seek(vp_ctx *c, double target)
     c->eof_drained = 0;
     state_store(&c->decoder_done, 0);
     state_store(&c->audio_done, 0);
-    c->audio_started = 0;
+    c->audio_timed = 0;
     __atomic_store_n(&c->seek_req, 0, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1629,19 +1693,16 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         const AVCodec *ac = avcodec_find_decoder(st->codecpar->codec_id);
         if (ac) {
             c->actx = avcodec_alloc_context3(ac);
-            if (c->actx && (avcodec_parameters_to_context(c->actx, st->codecpar) < 0 ||
-                           avcodec_open2(c->actx, ac, NULL) < 0)) avcodec_free_context(&c->actx);
+            if (c->actx) {
+                c->actx->pkt_timebase = st->time_base;
+                if (avcodec_parameters_to_context(c->actx, st->codecpar) < 0 ||
+                    avcodec_open2(c->actx, ac, NULL) < 0) avcodec_free_context(&c->actx);
+            }
         }
         if (!c->actx) { vp_log("audio codec %s not supported - playing without sound", avcodec_get_name(st->codecpar->codec_id)); c->aidx = -1; }
     }
     if (c->aidx >= 0) {
         c->rate = c->actx->sample_rate > 0 ? c->actx->sample_rate : 44100;
-        AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-        if (swr_alloc_set_opts2(&c->swr, &stereo, AV_SAMPLE_FMT_S16, c->rate,
-                                &c->actx->ch_layout, c->actx->sample_fmt, c->rate, 0, NULL) < 0 || swr_init(c->swr) < 0) {
-            vp_log("audio resampler failed - no sound");
-            c->aidx = -1;
-        }
         c->aframe = av_frame_alloc();
         if (!c->aframe) { snprintf(err, errlen, "audio frame allocation failed"); goto out; }
     }
@@ -1824,8 +1885,10 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         double first_pts = ready_frames ? c->ring_pts[c->r_head] : shown_pts;
         LightLock_Unlock(&c->lock);
         int vready = c->vidx < 0 || ready_frames >= 2 || state_load(&c->decoder_done);
+        audio_playhead audio = {0};
+        if (c->ndsp_ok) audio = audio_position(c);
         int aready = c->aidx < 0 || state_load(&c->audio_done) ||
-                     audio_prebuffer_ready(audio_free_slots(c), NBUF - 1, BUF_FRAMES, c->rate);
+                     audio_prebuffer_ready(audio.free_slots, audio.ahead);
         if (!started && vready && aready && !paused) {
             started = 1;
             late_set(c, 0); /* decoder-owned catch-up flags were reset while parked */
@@ -1837,8 +1900,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         }
         double clock;
         if (c->aidx >= 0) {
-            clock = audio_clock(c);
-            if (started && state_load(&c->audio_done) && audio_ahead(c) == 0) {
+            clock = audio.clock;
+            if (started && state_load(&c->audio_done) && !audio.pending) {
                 /* A video tail can outlast the audio. Do not deadlock a full
                  * video ring waiting for a DSP clock that can never advance. */
                 if (!audio_tail) {
@@ -1852,7 +1915,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         } else clock = (started && !paused) ? wall_base + (osGetTime() - wall0) / 1000.0 : wall_base;
         /* watchdog: sound queued and playing, but the clock has not moved for 1.5 s - the audio
          * channel got stuck; start again from here instead of standing still */
-        if (c->aidx >= 0 && started && !paused && !lid_closed && !sync_hold && audio_ahead(c) > 0) {
+        if (c->aidx >= 0 && started && !paused && !lid_closed && !sync_hold && audio.pending) {
             if (clock != stall_clock) { stall_clock = clock; stall_t = osGetTime(); }
             else if (osGetTime() - stall_t > 1500) {
                 vp_log("sound stuck at %.1fs - restarting playback there", clock);
@@ -1867,7 +1930,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
                 continue;
             }
         } else stall_t = osGetTime();
-        int buffering = !started || (c->aidx >= 0 && audio_ahead(c) == 0 && !state_load(&c->audio_done));
+        int buffering = !started || (c->aidx >= 0 && !audio.pending && !state_load(&c->audio_done));
         int drawing = started && !paused && !lid_closed && c->vidx >= 0;
         int gpu_wait = 0;
         if (vp_debug && started && !paused) {   /* clock step per loop */
@@ -2006,7 +2069,7 @@ video_progress:
         /* Both decoder workers have finished and their output has drained. */
         {
             int out_of_data = state_load(&c->decoder_done) &&
-                              (c->aidx < 0 || (state_load(&c->audio_done) && audio_ahead(c) == 0));
+                              (c->aidx < 0 || (state_load(&c->audio_done) && !audio.pending));
             LightLock_Lock(&c->lock);
             int remaining_frames = c->r_count;
             LightLock_Unlock(&c->lock);
@@ -2028,7 +2091,7 @@ video_progress:
         if (vp_debug && now - last_dbg >= 2000) {
             last_dbg = now;
             vp_log("dbg: started=%d ring=%d vq=%d aq=%d ahead=%.2f phase=%d frames=%d shown=%d skip=%d rfail=%d nproc=%d r=%08lx rr=%08lx pos=%.1f",
-                   started, c->r_count, c->vq.count, c->aq.count, c->aidx >= 0 ? audio_ahead(c) : -1.0, state_load(&c->dphase),
+                   started, c->r_count, c->vq.count, c->aq.count, c->aidx >= 0 ? audio.ahead : -1.0, state_load(&c->dphase),
                    state_load(&c->frames_out), c->shown, c->skipped, c->render_fail, c->nproc, c->last_r, c->last_rr, shown_pts);
             const double tms = SYSCLOCK_ARM11 / 1000.0;
             vp_log("dbg2: loops=%d work avg %.1f max %.1f ms | draw n=%d avg %.1f max %.1f ms | sleep avg %.1f ms",
@@ -2037,8 +2100,11 @@ video_progress:
                    c->loops ? c->vbl_sum / tms / c->loops : 0);
             vp_log("dbg3: frame pts gap min %.1f max %.1f ms | clock step per loop min %.1f max %.1f ms",
                    c->dp_min * 1000, c->dp_max * 1000, c->dc_min * 1000, c->dc_max * 1000);
-            vp_log("dbg4: mvd pictures: %d while processing, %d by render, %d drained; submitted=%u partial=%u calls=%d",
-                   c->n_proc_out, c->n_render_out, c->n_drain_out, c->submitted_pictures, c->partial_packets, c->nproc);
+            LightLock_Lock(&c->lock);
+            int pending_pts = c->npts;
+            LightLock_Unlock(&c->lock);
+            vp_log("dbg4: mvd pictures: %d while processing, %d by render, %d drained; submitted=%u partial=%u calls=%d pending pts=%d",
+                   c->n_proc_out, c->n_render_out, c->n_drain_out, c->submitted_pictures, c->partial_packets, c->nproc, pending_pts);
             vp_log("dbg6: frame copy n=%d avg %.1f max %.1f ms | packet decode n=%d avg %.1f max %.1f ms",
                    c->ncp, c->ncp ? c->cp_sum / tms / c->ncp : 0, c->cp_max / tms,
                    c->ndec, c->ndec ? c->dec_sum / tms / c->ndec : 0, c->dec_max / tms);
@@ -2111,7 +2177,8 @@ out:
     pq_clear(c, &c->vq); pq_clear(c, &c->aq);
     pq_clear(c, &c->pv); pq_clear(c, &c->pa);
     if (c->actx) avcodec_free_context(&c->actx);
-    if (c->swr) swr_free(&c->swr);
+    swr_free(&c->swr);
+    av_channel_layout_uninit(&c->swr_layout);
     if (c->aframe) av_frame_free(&c->aframe);
     if (c->mvd_ok) {
         /* Only possible before decoder thread creation. Bound startup-failure cleanup too. */
