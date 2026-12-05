@@ -136,6 +136,7 @@ typedef struct {
     int dphase;                     /* atomic: decoder phase and watchdog */
     int frames_out;                 /* atomic: decoder increments, main observes */
     int render_fail, nproc, npkt_v, shown, skipped;
+    unsigned partial_packets, submitted_pictures;
     u32 last_hash; int fc_drawn, fc_new, fc_dec0, fps_drawn, fps_new, fps_dec; u64 fps_t;
     int loops, nblit; u64 work_sum, work_max, blit_sum, blit_max, vbl_sum;   /* debug timing */
     double last_cpts, dp_min, dp_max, dc_min, dc_max, prev_clock; char ptslog[400]; int nptslog;
@@ -954,37 +955,68 @@ static void video_decode(vp_ctx *c, AVPacket *p)
         c->drain = 0;
     }
     if (render_interrupted(c)) return;
-    mvd_mark(c);
-    state_store(&c->dphase, 4);
-    if (!mvd_set_out(c)) return;
-    c->mvd_dirty = 1;
-    MVDSTD_ProcessNALUnitOut nal_out = {0};
-    Result r = mvdstdProcessVideoFrame(b, n, 0, &nal_out);
-    c->nproc++;
-    c->last_r = r;
-    if (vp_debug && r == MVD_STATUS_INCOMPLETEPROCESSING)
-        vp_log("mvd partial input: %lu of %lu bytes remain", (unsigned long)nal_out.remaining_size, (unsigned long)n);
-    if (c->mvd_first && r != MVD_STATUS_BUSY) r = mvdstdProcessVideoFrame(b, n, 0, NULL);
-    if (r == MVD_STATUS_BUSY) {
-        state_store(&c->fatal, MVD_STALLED);
-        vp_log("MVD busy processing video input; stopping before buffer reuse");
-        return;
+    size_t slice = annexb_first_slice(b, n);
+    int timestamp_queued = 0;
+    int accepted = 0;
+    size_t off = 0;
+    /* MVD may consume just an AUD or parameter set and leave the picture
+     * behind. Keep submitting the verified suffix of this access unit. */
+    for (unsigned attempt = 0; off < n && !render_interrupted(c); attempt++) {
+        if (attempt >= 128) {
+            vp_log("mvd: too many partial input replies");
+            worker_fail(c);
+            return;
+        }
+        mvd_mark(c);
+        state_store(&c->dphase, 4);
+        if (!mvd_set_out(c)) return;
+        c->mvd_dirty = 1;
+        MVDSTD_ProcessNALUnitOut nal_out = {0};
+        Result r = mvdstdProcessVideoFrame(b, n - off, 0, &nal_out);
+        c->nproc++;
+        c->last_r = r;
+        if (r == MVD_STATUS_BUSY) {
+            state_store(&c->fatal, MVD_STALLED);
+            vp_log("MVD busy processing video input; stopping before buffer reuse");
+            return;
+        }
+        accepted = MVD_CHECKNALUPROC_SUCCESS(r);
+        size_t next = n;
+        if (r == MVD_STATUS_INCOMPLETEPROCESSING || (accepted && nal_out.remaining_size)) {
+            if (!off) c->partial_packets++;
+            size_t resume = annexb_mvd_resume(b, n - off, nal_out.remaining_size);
+            if (resume == n - off) {
+                vp_log("mvd: invalid partial input (%lu bytes remain of %lu)",
+                       (unsigned long)nal_out.remaining_size, (unsigned long)(n - off));
+                worker_fail(c);
+                return;
+            }
+            next = off + resume;
+        }
+
+        /* Queue one timestamp per access unit, once its first slice was
+         * consumed. Header-only replies cannot create phantom picture PTS. */
+        if (accepted && !timestamp_queued && slice < next && r != MVD_STATUS_PARAMSET) {
+            int64_t ts = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
+            LightLock_Lock(&c->lock);
+            pts_insert(c, ts == AV_NOPTS_VALUE ? -1 : ts * c->vtb - c->start_time);
+            LightLock_Unlock(&c->lock);
+            timestamp_queued = 1;
+            c->submitted_pictures++;
+        } else if (!accepted) {
+            static int warned;
+            if (warned++ < 5) vp_log("mvd: frame rejected %08lx", r);
+        }
+        if (mvd_written(c)) {
+            c->n_proc_out++;
+            c->drain = 1;
+            if (!mvd_emit(c)) return;
+        }
+        if (next < n) memmove(b, b + (next - off), n - next);
+        off = next;
     }
     c->mvd_first = 0;
-    if (MVD_CHECKNALUPROC_SUCCESS(r)) {
-        int64_t ts = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
-        LightLock_Lock(&c->lock);
-        pts_insert(c, ts == AV_NOPTS_VALUE ? -1 : ts * c->vtb - c->start_time);
-        LightLock_Unlock(&c->lock);
-    } else {
-        static int warned;
-        if (warned++ < 5) vp_log("mvd: frame rejected %08lx", r);
-    }
-    if (mvd_written(c)) {            /* a picture came out while processing */
-        c->n_proc_out++;
-        c->drain = 1;                /* more may be pending: drain before the next packet */
-        mvd_emit(c);
-    } else if (MVD_CHECKNALUPROC_SUCCESS(r)) {
+    if (accepted && timestamp_queued && !c->drain && !render_interrupted(c)) {
         state_store(&c->dphase, 5);
         if (mvd_render_one(c)) { c->n_render_out++; mvd_emit(c); }
     }
@@ -2005,8 +2037,8 @@ video_progress:
                    c->loops ? c->vbl_sum / tms / c->loops : 0);
             vp_log("dbg3: frame pts gap min %.1f max %.1f ms | clock step per loop min %.1f max %.1f ms",
                    c->dp_min * 1000, c->dp_max * 1000, c->dc_min * 1000, c->dc_max * 1000);
-            vp_log("dbg4: mvd pictures: %d while processing, %d by render, %d drained afterwards (packets %d)",
-                   c->n_proc_out, c->n_render_out, c->n_drain_out, c->nproc);
+            vp_log("dbg4: mvd pictures: %d while processing, %d by render, %d drained; submitted=%u partial=%u calls=%d",
+                   c->n_proc_out, c->n_render_out, c->n_drain_out, c->submitted_pictures, c->partial_packets, c->nproc);
             vp_log("dbg6: frame copy n=%d avg %.1f max %.1f ms | packet decode n=%d avg %.1f max %.1f ms",
                    c->ncp, c->ncp ? c->cp_sum / tms / c->ncp : 0, c->cp_max / tms,
                    c->ndec, c->ndec ? c->dec_sum / tms / c->ndec : 0, c->dec_max / tms);

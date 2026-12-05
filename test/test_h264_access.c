@@ -18,6 +18,21 @@ int main(void)
     assert(!h264_can_restart(idr_only, 0));
     assert(h264_can_restart(idr_only, 1));
 
+    assert(annexb_first_slice(annexb, sizeof annexb) == 20);
+    assert(annexb_first_slice(annexb, 17) == 17);
+    /* Simulate the DSP stopping at the first header, then the PPS, then
+     * the picture. The start code can contain three or four bytes. */
+    size_t first = annexb_mvd_resume(annexb, sizeof annexb, sizeof annexb - 6);
+    assert(first == 7);
+    size_t second = annexb_mvd_resume(annexb + first, sizeof annexb - first, sizeof annexb - 12);
+    assert(first + second == 12);
+    size_t third = annexb_mvd_resume(annexb + 12, sizeof annexb - 12, sizeof annexb - 17);
+    assert(12 + third == 17);
+    assert(annexb_mvd_resume(annexb, sizeof annexb, sizeof annexb) == sizeof annexb);
+    assert(annexb_mvd_resume(annexb, sizeof annexb, sizeof annexb + 1) == sizeof annexb);
+    assert(annexb_mvd_resume(annexb, sizeof annexb, sizeof annexb - 5) == sizeof annexb);
+    assert(annexb_mvd_resume(annexb, sizeof annexb, 3) == sizeof annexb);
+
     const uint8_t late_headers[] = {0, 0, 1, 0x65, 0xaa,
                                    0, 0, 1, 0x67, 0xbb, 0, 0, 1, 0x68, 0xcc};
     assert(!h264_can_restart(h264_access_flags(late_headers, sizeof late_headers, 0), 0));

@@ -32,6 +32,33 @@ static inline int annexb_next_nal(const uint8_t *data, size_t size, size_t *off,
     return 1;
 }
 
+/* Offset of the first picture-bearing NAL header, or size for headers only. */
+static inline size_t annexb_first_slice(const uint8_t *data, size_t size)
+{
+    size_t off = 0;
+    while ((off = annexb_start(data, size, off)) < size && size - off > 3) {
+        off += 3;
+        unsigned type = data[off] & 31;
+        if (type >= 1 && type <= 5) return off;
+    }
+    return size;
+}
+
+/* MVD reports a suffix length after consuming part of an Annex B buffer.
+ * Resume only at an intact start code and require forward progress. */
+static inline size_t annexb_mvd_resume(const uint8_t *data, size_t size, size_t remaining)
+{
+    if (remaining < 4 || remaining >= size) return size;
+    size_t off = size - remaining;
+    size_t start = annexb_start(data, size, off);
+    if (size - start <= 3) return size;
+    while (off < start) {
+        if (data[off++] != 0) return size;
+    }
+    unsigned header = data[start + 3];
+    return (header & 0x80) || !(header & 31) ? size : start;
+}
+
 /* Parameter sets must precede the first slice in a restart packet. A muxer's
  * keyframe flag can also describe a non-IDR recovery point in an open GOP. */
 static inline unsigned h264_access_flags(const uint8_t *data, size_t size, unsigned nal_width)
