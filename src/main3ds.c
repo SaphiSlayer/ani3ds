@@ -23,6 +23,8 @@
 #include "overlay.h"
 #include "vp.h"
 #include "app.h"
+#include "playui.h"
+#include <sys/iosupport.h>
 
 /* libctru's default main stack is 32 KB; ffmpeg's stream probing decodes
  * H.264 on this thread and needs much more (crashed in ff_h264 at 0.1) */
@@ -67,14 +69,14 @@ static char g_subs_url[1024];   /* ... and where it came from */
 char g_sub_lang[32] = "en";    /* the preferred language */
 /* Languages observed in the site's soft-subtitle tracks on the test console. */
 subtitle_language_t g_site_langs[SUB_LANGUAGE_MAX] = {
-    { "en", "English" }, { "pl", "Portuguese (Brazil)" },
-    { "ru", "Russian (Russia)" }, { "zh", "Chinese (Simplified)" },
-    { "ar", "Arabic (Saudi Arabia)" }, { "ge", "German (Germany)" },
-    { "es", "Spanish (Latin America)" }, { "fr", "French (France)" },
-    { "it", "Italian (Italy)" }, { "de", "German" },
-    { "pt", "Portuguese" }, { "id", "Indonesian" },
-    { "ma", "Malay" }, { "th", "Thai" },
-    { "vi", "Vietnamese" }, { "may", "Malay" }
+    { "en", "Anglais" }, { "pl", "Portugais (Brésil)" },
+    { "ru", "Russe" }, { "zh", "Chinois (simplifié)" },
+    { "ar", "Arabe" }, { "ge", "Allemand (Allemagne)" },
+    { "es", "Espagnol (Amérique latine)" }, { "fr", "Français" },
+    { "it", "Italien" }, { "de", "Allemand" },
+    { "pt", "Portugais" }, { "id", "Indonésien" },
+    { "ma", "Malais" }, { "th", "Thaï" },
+    { "vi", "Vietnamien" }, { "may", "Malais" }
 };
 int g_nsite_langs = 16;
 
@@ -230,23 +232,23 @@ static int touched_slot(const slot_t *v, int n)
 
 static void draw_slots(const slot_t *v, int n)
 {
-    static const char *name[] = { "Audio", "Subtitles", "Max quality", "Top screen", "Bottom screen", "Subtitle size" };
+    static const char *name[] = { "Audio", "Sous-titres", "Qualité max", "Écran haut", "Écran bas", "Taille ST" };
     consoleSelect(&setc);
     for (int i = 0; i < n; i++) {
         const char *a, *b;
         int first;
         if (v[i].id == S_SUBSIZE) {   /* value + reset button; D-pad up/down changes it while playing */
-            printf("\x1b[%d;1H\x1b[2K  %-14s%3d%%  \x1b[30;47m reset \x1b[0m \x1b[2m\x18\x19 D-pad\x1b[0m", v[i].row + 1,
+            printf("\x1b[%d;1H\x1b[2K  %-14s%3d%%  \x1b[30;47m défaut \x1b[0m \x1b[2m\x18\x19 croix\x1b[0m", v[i].row + 1,
                    name[S_SUBSIZE], g_subsize);
             g_hit_row[S_SUBSIZE] = (setc.windowY - 1) + (setc.cursorY - 1);
             continue;
         }
         switch (v[i].id) {
-        case S_MODE: a = "sub"; b = "dub"; first = !strcmp(g_mode, "sub"); break;
-        case S_SUBS: a = "on"; b = "off"; first = g_subs_on; break;
+        case S_MODE: a = "VOST"; b = "doublé"; first = !strcmp(g_mode, "sub"); break;
+        case S_SUBS: a = "oui"; b = "non"; first = g_subs_on; break;
         case S_MAXQ: a = "480p"; b = "720p"; first = g_maxq == 480; break;
         case S_WIDE: a = "400 px"; b = "800 px"; first = !g_wide; break;
-        default: a = "on"; b = "off"; first = !g_bot_off; break;
+        default: a = "oui"; b = "non"; first = !g_bot_off; break;
         }
         printf("\x1b[%d;1H\x1b[2K  %-14s%s %s \x1b[0m %s %s \x1b[0m", v[i].row + 1, name[v[i].id],
                first ? "\x1b[30;47m" : "\x1b[2m", a, first ? "\x1b[2m" : "\x1b[30;47m", b);
@@ -271,7 +273,7 @@ static void bottom_help(const char *lines)
     if (*lines) menu_settings();   /* empty help = playback / message screens */
     consoleSelect(&bot);
     consoleClear();
-    printf("\x1b[36;1mani3ds " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
+    printf("\x1b[36;1mani3ds " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  ST \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "oui" : "non", g_maxq);
     printf("\x1b[2m---------------------------------------\x1b[0m\n");
     if (*lines) {   /* no second rule when there is no help text (playback screen) */
         printf("%s", lines);
@@ -754,6 +756,28 @@ static int wait_wifi(int secs)
     return 0;
 }
 
+/* the touch player screen (graphical interface): its state and settings */
+static pu_state g_pu;
+static int g_pu_have, g_cur_ei;
+
+static void pu_fill_settings(pu_settings *s)
+{
+    s->subs_on = g_subs_on;
+    s->has_subs = g_subs.n > 0;
+    s->subsize = g_subsize;
+    s->volume = vp_gain;
+    s->wide = g_wide;
+    s->has_next = g_cur_ei + 1 < g_neps;
+}
+
+static void pu_refresh(void)
+{
+    if (!g_gui || !g_pu_have || g_bot_off) return;
+    pu_settings ps;
+    pu_fill_settings(&ps);
+    playui_update(&g_pu, &ps);
+}
+
 static void vp_status_cb(const char *title, const vp_state *st)
 {
     int p = (int)st->pos, d = (int)st->dur;
@@ -763,6 +787,18 @@ static void vp_status_cb(const char *title, const vp_state *st)
         if (!st->buffering && st->pos > 3 &&
             osGetTime() - g_last_checkpoint > 30000) checkpoint(g_pos, 0);
     }
+    if (g_gui) {   /* the touch player screen */
+        g_pu.pos = st->pos;
+        g_pu.dur = st->dur;
+        g_pu.buffered = st->buffered;
+        g_pu.seek_to = st->seek_to;
+        g_pu.paused = st->paused;
+        g_pu.buffering = st->buffering;
+        g_pu.height = st->height;
+        g_pu_have = 1;
+        pu_refresh();
+        return;
+    }
     if (g_bot_off) return;
     consoleSelect(&bot);
     if (g_lastlog_new) {
@@ -770,17 +806,17 @@ static void vp_status_cb(const char *title, const vp_state *st)
         printf("\x1b[5;1H\x1b[0J%s", g_lastlog);
     }
     consoleSelect(&setc);   /* status on the lower part, touch settings under it */
-    printf("\x1b[1;1H\x1b[2K\x1b[33mframes/s  drawn %2d  new %2d  decoded %2d%s\x1b[0m",
+    printf("\x1b[1;1H\x1b[2K\x1b[33mimages/s  aff. %2d  nouv. %2d  déc. %2d%s\x1b[0m",
            st->fps_drawn, st->fps_new, st->fps_dec, g_l2 ? "" : "  noL2");
-    printf("\x1b[2;1H\x1b[2K\x1b[36m%s %d:%02d", st->paused ? "PAUSED " : st->buffering ? "loading" : "playing", p / 60, p % 60);
+    printf("\x1b[2;1H\x1b[2K\x1b[36m%s %d:%02d", st->paused ? "PAUSE  " : st->buffering ? "charge." : "lecture", p / 60, p % 60);
     if (d > 0) printf("/%d:%02d", d / 60, d % 60);
     if (st->seek_to >= 0) {   /* L/R presses being added up */
         int t = (int)st->seek_to;
         printf(" \x1b[33;1m-> %d:%02d\x1b[0m\x1b[36m", t / 60, t % 60);
     }
-    printf(" %dp %.0fk buf %ds\x1b[0m", st->height, st->net_kbps, (int)st->buffered);
-    printf("\x1b[3;1H\x1b[2KA pause B stop </> 10s L/R 1min (sums)");
-    printf("\x1b[4;1H\x1b[2KX next  START go to min  SELECT screen");
+    printf(" %dp %.0fk tamp. %ds\x1b[0m", st->height, st->net_kbps, (int)st->buffered);
+    printf("\x1b[3;1H\x1b[2KA pause B stop </> 10s L/R 1min (cumul)");
+    printf("\x1b[4;1H\x1b[2KX suivant  START aller à  SELECT écran");
     draw_slots(play_slots, NSLOTS(play_slots));
     consoleSelect(&setc);   /* volume under the touch settings, like the subtitle size */
     printf("\x1b[11;1H\x1b[2K  %-14s%3d%%  \x1b[2mZL - / ZR +\x1b[0m", "Volume", vp_gain);
@@ -813,27 +849,70 @@ static void vp_overlay_cb(u16 *fb, double pts)
     overlay_draw(fb, sub_text(pts));
 }
 
+static void vol_step(int up);
+static void subsize_step(int up);
+
+/* a touch on the player screen did something */
+static void pu_action(int act, double seek)
+{
+    switch (act) {
+    case PU_PAUSE: vp_inject_keys |= KEY_A; break;
+    case PU_BACK: vp_inject_keys |= KEY_LEFT; break;
+    case PU_FWD: vp_inject_keys |= KEY_RIGHT; break;
+    case PU_NEXT: if (g_cur_ei + 1 < g_neps) { g_next_req = 1; vp_quit_req = 1; } break;
+    case PU_STOP: vp_quit_req = 1; break;
+    case PU_SUBS: g_subs_on = !g_subs_on; playback_config_dirty = 1; break;
+    case PU_SUB_MINUS: case PU_SUB_PLUS: subsize_step(act == PU_SUB_PLUS); break;
+    case PU_VOL_MINUS: case PU_VOL_PLUS: vol_step(act == PU_VOL_PLUS); break;
+    case PU_WIDE: apply_setting(S_WIDE, 1); g_reopen = 1; vp_quit_req = 1; break;   /* reopened at the same spot */
+    case PU_SCREEN: apply_setting(S_SCREEN, 1); break;
+    case PU_GOTO: vp_inject_keys |= KEY_START; playui_invalidate(); break;
+    case PU_SEEK: vp_seek_abs = seek; break;
+    }
+}
+
+static void subsize_step(int up)   /* subtitle size in 25 % steps */
+{
+    overlay_set_size(g_subsize + (up ? 25 : -25));
+    g_subsize = overlay_size();
+    playback_config_dirty = 1;
+}
+
+static void vol_step(int up)   /* volume in 25 % steps, up to 4x for quiet videos */
+{
+    int v = vp_gain + (up ? 25 : -25);
+    vp_gain = v < 25 ? 25 : v > 400 ? 400 : v;
+    playback_config_dirty = 1;
+    static char vt[2][24];   /* a new pointer each time, so the overlay redraws it */
+    static int vi;
+    vi ^= 1;
+    snprintf(vt[vi], sizeof vt[vi], "Volume %d %%", vp_gain);
+    g_vol_txt = vt[vi];
+    g_vol_until = osGetTime() + 1500;
+}
+
 static void vp_tick_cb(u32 k, double pts)
 {
+    if (k & KEY_START) playui_invalidate();   /* the keyboard covers the bottom screen */
     if (k & KEY_Y) { g_subs_on = !g_subs_on; playback_config_dirty = 1; }
-    if (k & (KEY_DUP | KEY_DDOWN)) {   /* subtitle size in 25 % steps */
-        overlay_set_size(g_subsize + (k & KEY_DUP ? 25 : -25));
-        g_subsize = overlay_size();
-        playback_config_dirty = 1;
-    }
-    if (k & (KEY_ZL | KEY_ZR)) {   /* volume in 25 % steps, up to 4x for quiet videos */
-        int v = vp_gain + (k & KEY_ZR ? 25 : -25);
-        vp_gain = v < 25 ? 25 : v > 400 ? 400 : v;
-        playback_config_dirty = 1;
-        static char vt[2][24];   /* a new pointer each time, so the overlay redraws it */
-        static int vi;
-        vi ^= 1;
-        snprintf(vt[vi], sizeof vt[vi], "Volume %d%%", vp_gain);
-        g_vol_txt = vt[vi];
-        g_vol_until = osGetTime() + 1500;
-    }
+    if (k & (KEY_DUP | KEY_DDOWN)) subsize_step(k & KEY_DUP);
+    if (k & (KEY_ZL | KEY_ZR)) vol_step(k & KEY_ZR);
     if (k & KEY_X) { g_next_req = 1; vp_quit_req = 1; }
-    if (k & KEY_SELECT) apply_setting(S_SCREEN, 1);
+    if (k & KEY_SELECT) { apply_setting(S_SCREEN, 1); playui_invalidate(); }
+    if (g_gui) {   /* touch player screen; any change above shows on it right away */
+        if (g_bot_off && (k & KEY_TOUCH)) {   /* a tap on the dark screen lights it again */
+            apply_setting(S_SCREEN, 1);
+            playui_invalidate();
+        } else if (!g_bot_off) {
+            touchPosition t;
+            hidTouchRead(&t);
+            double seek = -1;
+            int act = playui_input(k, hidKeysHeld(), t.px, t.py, &seek);
+            if (act != PU_NONE) pu_action(act, seek);
+        }
+        pu_refresh();
+        return;
+    }
     if (k & KEY_TOUCH) {
         int id = touched_slot(play_slots, NSLOTS(play_slots));
         if (id >= 0) apply_setting(id, 1);
@@ -848,6 +927,78 @@ static const u8 *vp_submask_cb(double pts, int *rows, int *changed)
 
 static const vp_ui g_ui = { vp_log_cb, vp_status_cb, vp_overlay_cb, vp_tick_cb, vp_submask_cb };
 
+/* The classic interface prints UTF-8 text (the French strings) through libctru's console, whose
+ * font is CP437: stdout gets a writer that converts on the way. Bytes that are not valid UTF-8
+ * (titles already converted by con()) pass through unchanged. */
+static const devoptab_t *g_con_dot;
+static devoptab_t g_utf8_dot;
+
+static int cp437_of(unsigned c)
+{
+    static const unsigned short hi[128] = {   /* CP437 0x80-0xFF as Unicode */
+        0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7, 0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
+        0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9, 0x00FF, 0x00D6, 0x00DC, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
+        0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA, 0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+        0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+        0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4, 0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+        0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248, 0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+    };
+    for (int i = 0; i < 128; i++) if (hi[i] == c) return 0x80 + i;
+    switch (c) {   /* close enough */
+    case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: return 'A';
+    case 0x00C8: case 0x00CA: case 0x00CB: return 'E';
+    case 0x00CE: case 0x00CF: return 'I';
+    case 0x00D4: return 'O';
+    case 0x00D9: case 0x00DB: return 'U';
+    case 0x0152: return 'O';
+    case 0x0153: return 'o';
+    case 0x2018: case 0x2019: return '\'';
+    case 0x201C: case 0x201D: return '"';
+    case 0x2013: case 0x2014: return '-';
+    case 0x2026: return 0xFA;
+    case 0x202F: return ' ';
+    case 0x2190: return 0x1B;
+    case 0x2192: return 0x1A;
+    case 0x2191: return 0x18;
+    case 0x2193: return 0x19;
+    }
+    return '?';
+}
+
+static ssize_t utf8_con_write(struct _reent *r, void *fd, const char *ptr, size_t len)
+{
+    char out[256];
+    size_t n = 0;
+    const unsigned char *p = (const unsigned char *)ptr, *end = p + len;
+    while (p < end) {
+        unsigned c = *p;
+        int k = c >= 0xC2 && c <= 0xDF ? 1 : c >= 0xE0 && c <= 0xEF ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0;
+        int ok = k && p + k < end;
+        for (int i = 1; ok && i <= k; i++) if (p + i >= end || (p[i] & 0xC0) != 0x80) ok = 0;
+        if (ok) {
+            unsigned cp = k == 1 ? (c & 31) << 6 | (p[1] & 63) :
+                          k == 2 ? (c & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63) :
+                                   (c & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63);
+            out[n++] = (char)cp437_of(cp);
+            p += k + 1;
+        } else out[n++] = (char)*p++;
+        if (n == sizeof out) { g_con_dot->write_r(r, fd, out, n); n = 0; }
+    }
+    if (n) g_con_dot->write_r(r, fd, out, n);
+    return (ssize_t)len;
+}
+
+static void utf8_console_hook(void)
+{
+    if (g_con_dot || !devoptab_list[STD_OUT] || !devoptab_list[STD_OUT]->write_r) return;
+    g_con_dot = devoptab_list[STD_OUT];
+    g_utf8_dot = *g_con_dot;
+    g_utf8_dot.write_r = utf8_con_write;
+    devoptab_list[STD_OUT] = &g_utf8_dot;
+}
+
 static void consoles_init(void)
 {
     gfxSetWide(false);   /* the 8x8 console is 400 px wide (the graphical interface may have used 800) */
@@ -857,6 +1008,7 @@ static void consoles_init(void)
     consoleInit(GFX_BOTTOM, &setc);
     consoleSetWindow(&bot, 1, 1, 40, SET_Y);                  /* (1-based) */
     consoleSetWindow(&setc, 1, SET_Y + 1, 40, 30 - SET_Y);
+    utf8_console_hook();
     consoleSelect(&bot);
     app_log("consoles: wide %d, top fmt %d", gfxIsWide(), gfxGetScreenFormat(GFX_TOP));
 }
@@ -865,7 +1017,7 @@ static void consoles_init(void)
 static void play_header(const episode_t *e)
 {
     consoleSelect(&bot);
-    printf("\x1b[36m%.40s\x1b[0m\nEpisode %s %.30s\n", con(g_show.title), e->num, con(e->title));
+    printf("\x1b[36m%.40s\x1b[0m\nÉpisode %s %.30s\n", con(g_show.title), e->num, con(e->title));
     consoleSelect(&top);
 }
 
@@ -879,22 +1031,33 @@ static void video_screens(const episode_t *e)
     consoleSetWindow(&setc, 1, SET_Y + 1, 40, 30 - SET_Y);
     for (int i = 0; i < S_COUNT; i++) g_hit_row[i] = -9;
     consoleSelect(&bot);
-    printf("\x1b[36;1mani3ds " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
-    printf("\x1b[2m---------------------------------------\x1b[0m\n");
-    play_header(e);
+    consoleClear();
+    consoleSelect(&top);
+    /* the console only sets the bottom screen up (RGB565, one buffer); the player screen draws over it */
+    char ep[200];
+    int n = snprintf(ep, sizeof ep, "\xc3\x89pisode %s", e->num);
+    char plain[40];
+    snprintf(plain, sizeof plain, "Episode %s", e->num);
+    if (e->title[0] && strcmp(e->title, plain) && n > 0 && n < (int)sizeof ep)
+        snprintf(ep + n, sizeof ep - n, " \xc2\xb7 %s", e->title);
+    else if (n > 0 && n < (int)sizeof ep)
+        snprintf(ep + n, sizeof ep - n, " \xc2\xb7 %s", strcmp(g_mode, "dub") ? "VO sous-titrée" : "Version doublée");
+    playui_open(g_show.title, ep);
+    g_pu_have = 0;
 }
 
 /* resolve + play episode index ei; returns 0 played, 1 next requested/finished, <0 error */
 int play_episode(int ei, char *msg, size_t msglen)
 {
     episode_t *e = &g_eps[ei];
+    g_cur_ei = ei;
     char title[260], err[200];
-    snprintf(title, sizeof title, "%s - Episode %s", g_show.title, e->num);
+    snprintf(title, sizeof title, "%s - Épisode %s", g_show.title, e->num);
     if (!g_gui) {
         bottom_help("");
         play_header(e);
         consoleClear();
-        printf("\x1b[12;1H   Fetching episode %s (%s)...\n   B is ignored until the stream opens.", e->num, g_mode);
+        printf("\x1b[12;1H   Récupération de l’épisode %s (%s)...\n   B est ignoré tant que la vidéo n’est pas ouverte.", e->num, g_mode);
         present();
     }
 
@@ -903,33 +1066,33 @@ int play_episode(int ei, char *msg, size_t msglen)
     overlay_reset();
     int old = hist_find(&g_show);
     double resume = old >= 0 && !strcmp(g_hist[old].ep, e->num) ? g_hist[old].pos : 0;
-    if (resume > 3) logf_("saved position %d:%02d\n", (int)resume / 60, (int)resume % 60);
+    if (resume > 3) logf_("position enregistrée %d:%02d\n", (int)resume / 60, (int)resume % 60);
     snprintf(g_checkpoint_ep, sizeof g_checkpoint_ep, "%s", e->num);
     g_last_checkpoint = osGetTime();
     int fails = 0, drops = 0, started = 0;
     u64 startup_began = osGetTime();
     for (;;) {
-        busy("finding servers");
+        busy("Recherche des serveurs");
         ani_sources_free(g_src, g_nsrc > 0 ? g_nsrc : 0);
         g_src = NULL;
         g_nsrc = 0;
         u64 source_start = osGetTime();
         g_nsrc = ani_sources(g_show.id, e->num, g_mode, &g_src, err, sizeof err);
         app_log("startup source list %lums (%d listed)", (unsigned long)(osGetTime() - source_start), g_nsrc);
-        if (g_nsrc <= 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
-        logf_("%d servers\n", g_nsrc);
+        if (g_nsrc <= 0) { snprintf(msg, msglen, "Épisode %s : %s", e->num, err); return -1; }
+        logf_("%d serveurs\n", g_nsrc);
         ani_select_subtitles(g_src, g_nsrc, g_sub_lang);
         for (;;) {
             if (!started && osGetTime() - startup_began > 180000) {
-                snprintf(msg, msglen, "Playback startup timed out after trying %d sources", fails);
+                snprintf(msg, msglen, "Démarrage trop long après %d sources essayées", fails);
                 return -1;
             }
-            busy("checking streams");
+            busy("Vérification des flux");
             u64 pick_start = osGetTime();
             int k = ani_pick(g_src, g_nsrc, g_maxq, err, sizeof err);
             app_log("startup stream checks %lums (result %d)", (unsigned long)(osGetTime() - pick_start), k);
-            if (k == -2) { logf_("checking more listed servers\n"); continue; }
-            if (k < 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
+            if (k == -2) { logf_("vérification d’autres serveurs\n"); continue; }
+            if (k < 0) { snprintf(msg, msglen, "Épisode %s : %s", e->num, err); return -1; }
             source_t *s = &g_src[k];
             if (vp_debug) {
                 app_log("server %s %s/%s %dp", s->track, s->provider, s->server, s->height);
@@ -938,13 +1101,13 @@ int play_episode(int ei, char *msg, size_t msglen)
                 app_log("subs %s", s->subs);
             }
             logf_("server %s/%s %dp (%s)\n", s->provider, s->server, s->height,
-                  !strcmp(s->track, "ssub") ? (s->subs[0] ? "soft subs" : "no subs") : !strcmp(s->track, "sub") ? "hard subs" : "dub");
+                  !strcmp(s->track, "ssub") ? (s->subs[0] ? "sous-titres" : "sans sous-titres") : !strcmp(s->track, "sub") ? "sous-titres incrustés" : "doublé");
             if (strcmp(g_subs_url, s->subs)) {   /* subtitles belong to the provider */
                 subs_free(&g_subs);
                 overlay_reset();
                 snprintf(g_subs_url, sizeof g_subs_url, "%s", s->subs);
                 if (s->subs[0]) {
-                    busy("loading subtitles");
+                    busy("Chargement des sous-titres");
                     long st = 0;
                     char *v = NULL;
                     u64 subtitle_start = osGetTime();
@@ -961,13 +1124,13 @@ int play_episode(int ei, char *msg, size_t msglen)
                     if (subtitle_client) curl_easy_cleanup(subtitle_client);
                     app_log("startup subtitle fetch %lums (HTTP %ld)",
                             (unsigned long)(osGetTime() - subtitle_start), st);
-                    if (v && st == 200) logf_("subtitles: %d lines\n", subs_parse(&g_subs, v));
-                    else logf_("subtitles failed (%ld %s)\n", st, v ? "" : err);
+                    if (v && st == 200) logf_("sous-titres : %d lignes\n", subs_parse(&g_subs, v));
+                    else logf_("échec des sous-titres (%ld %s)\n", st, v ? "" : err);
                     free(v);
                 }
             }
             history_update(&g_show, e->num);
-            busy(resume > 0 ? "reopening video" : "opening video");
+            busy(resume > 0 ? "Réouverture de la vidéo" : "Ouverture de la vidéo");
 
             g_dur = 0;
             g_pos = resume;
@@ -1001,7 +1164,7 @@ int play_episode(int ei, char *msg, size_t msglen)
             if (g_asleep) { g_woke = 1; g_pos = g_sleep_pos; }   /* stopped for sleep: continue where the lid closed */
             if (g_reopen && !g_woke) {
                 resume = g_pos > 1 ? g_pos - 1 : 0;
-                logf_("screen %d px, continuing at %d:%02d\n", g_wide ? 800 : 400, (int)resume / 60, (int)resume % 60);
+                logf_("écran %d px, reprise à %d:%02d\n", g_wide ? 800 : 400, (int)resume / 60, (int)resume % 60);
                 continue;
             }
             if (g_woke) {
@@ -1010,25 +1173,25 @@ int play_episode(int ei, char *msg, size_t msglen)
                 resume = g_pos > 3 ? g_pos - 2 : 0;
                 if (g_gui) {
                     static char wb[80];
-                    snprintf(wb, sizeof wb, "Welcome back - continuing at %d:%02d (waiting for Wi-Fi)", (int)resume / 60, (int)resume % 60);
+                    snprintf(wb, sizeof wb, "Re ! Reprise à %d:%02d (attente du Wi-Fi)", (int)resume / 60, (int)resume % 60);
                     busy(wb);
                 } else {
                     consoleClear();
-                    printf("\x1b[12;1H   Welcome back - continuing at %d:%02d\n   (waiting for Wi-Fi)", (int)resume / 60, (int)resume % 60);
+                    printf("\x1b[12;1H   Re ! Reprise à %d:%02d\n   (attente du Wi-Fi)", (int)resume / 60, (int)resume % 60);
                     present();
                 }
-                logf_("woke up, continuing at %d:%02d\n", (int)resume / 60, (int)resume % 60);
-                if (!wait_wifi(30)) { snprintf(msg, msglen, "No Wi-Fi after sleep (stopped at %d:%02d)", (int)resume / 60, (int)resume % 60); return -1; }
+                logf_("réveil, reprise à %d:%02d\n", (int)resume / 60, (int)resume % 60);
+                if (!wait_wifi(30)) { snprintf(msg, msglen, "Pas de Wi-Fi après la veille (arrêt à %d:%02d)", (int)resume / 60, (int)resume % 60); return -1; }
                 break;   /* fresh server links: the old ones may have expired while asleep */
             }
             if (r < 0 && g_dur > 0 && g_pos > g_dur - 15) r = 0;   /* broke off in the end credits: count as played */
-            if (r < 0 && !strncmp(perr, "stream ended early", 18) && ++drops <= 3) {
+            if (r < 0 && !strncmp(perr, "flux interrompu", 15) && ++drops <= 3) {
                 /* the connection broke off for longer than the player waits: same server again,
                  * at the same spot, once Wi-Fi is there */
                 resume = g_pos > 3 ? g_pos - 2 : 0;
-                logf_("%s - reconnecting at %d:%02d\n", perr, (int)resume / 60, (int)resume % 60);
-                busy("connection lost - waiting for Wi-Fi");
-                if (!wait_wifi(60)) { snprintf(msg, msglen, "No Wi-Fi (stopped at %d:%02d)", (int)resume / 60, (int)resume % 60); return -1; }
+                logf_("%s – reconnexion à %d:%02d\n", perr, (int)resume / 60, (int)resume % 60);
+                busy("Connexion perdue – attente du Wi-Fi");
+                if (!wait_wifi(60)) { snprintf(msg, msglen, "Pas de Wi-Fi (arrêt à %d:%02d)", (int)resume / 60, (int)resume % 60); return -1; }
                 continue;
             }
             if (r < 0) {
@@ -1037,11 +1200,11 @@ int play_episode(int ei, char *msg, size_t msglen)
                 s->height = -3;
                 if (++fails < g_nsrc && fails < 10 &&
                     (started || osGetTime() - startup_began < 180000)) continue;
-                snprintf(msg, msglen, "Playback failed: %s", perr);
+                snprintf(msg, msglen, "Échec de la lecture : %s", perr);
                 return -1;
             }
             if (g_next_req || (g_dur > 0 && g_pos >= g_dur - 15)) checkpoint(0, 1);
-            snprintf(msg, msglen, "Played episode %s", e->num);
+            snprintf(msg, msglen, "Épisode %s regardé", e->num);
             return g_next_req ? 1 : 0;
         }
     }
@@ -1062,7 +1225,7 @@ static void episode_session(int ei)
         if (aptShouldClose()) return;
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X during playback: straight to next */
         bottom_on();
-        static const char *opts[] = { "next", "replay", "previous", "select episode", "back to search" };
+        static const char *opts[] = { "suivant", "revoir", "précédent", "choisir un épisode", "retour à la recherche" };
         int sel = (r < 0 || ei + 1 >= g_neps) ? 1 : 0;
         for (;;) {
             consoleSelect(&top);
@@ -1070,14 +1233,14 @@ static void episode_session(int ei)
             char t[51];
             fit(t, con(g_show.title), 50);
             printf("\x1b[1;1H\x1b[36;1m%s\x1b[0m\n", t);
-            printf("Episode %s of %d  (%s)\n\n", g_eps[ei].num, g_neps, g_mode);
+            printf("Épisode %s sur %d  (%s)\n\n", g_eps[ei].num, g_neps, g_mode);
             printf("%s%s\x1b[0m\n\n", r < 0 ? "\x1b[31m" : "\x1b[32m", msg);
             for (int i = 0; i < 5; i++) {
                 int dis = (i == 0 && ei + 1 >= g_neps) || (i == 2 && ei == 0);
                 printf("  %s%s %s\x1b[0m\n", i == sel ? "\x1b[30;47m>" : " ", dis ? "\x1b[2m" : "", opts[i]);
             }
             present();
-            bottom_help("Up/Down choose, A ok, B episode list\n");
+            bottom_help("Haut/Bas choisir, A ok, B liste\n");
             u32 k = wait_keys();
             if (k & KEY_DOWN) sel = (sel + 1) % 5;
             if (k & KEY_UP) sel = (sel + 4) % 5;
@@ -1105,11 +1268,11 @@ static void ep_row(int i, char *out, int w)
 static int resolve_anilist(anime_t *a, char *err, size_t errlen)
 {
     anime_t *r;
-    busy("finding the show again");
+    busy("Recherche de l’anime");
     int n = ani_search(a->title, &r, err, errlen);
     for (int i = 0; i < n; i++)
         if (!strcmp(r[i].al, a->al)) { *a = r[i]; free(r); return 0; }
-    if (n > 0) { free(r); snprintf(err, errlen, "not found again by its title"); }
+    if (n > 0) { free(r); snprintf(err, errlen, "introuvable avec ce titre"); }
     return -1;
 }
 
@@ -1117,11 +1280,11 @@ static void show_screen(const anime_t *a)
 {
     g_show = *a;
     char err[200];
-    busy("loading episodes");
+    busy("Chargement des épisodes");
     free(g_eps); g_eps = NULL;
     g_neps = g_show.id[0] ? ani_episodes(g_show.id, &g_eps, err, sizeof err) : -1;
     if (g_neps <= 0 && g_show.al[0] && !resolve_anilist(&g_show, err, sizeof err)) {
-        busy("loading episodes");
+        busy("Chargement des épisodes");
         g_neps = ani_episodes(g_show.id, &g_eps, err, sizeof err);
     }
     if (g_neps <= 0) {
@@ -1136,9 +1299,9 @@ static void show_screen(const anime_t *a)
     if (last) for (int i = 0; i < g_neps; i++) if (!strcmp(g_eps[i].num, last)) { sel = i + 1 < g_neps ? i + 1 : i; break; }
     for (;;) {
         char title[260];
-        snprintf(title, sizeof title, "%s  (%d eps)", g_show.title, g_neps);
-        draw_list(title, g_neps, sel, ep_row, last ? "\x1b[2mcursor starts after your last watched episode\x1b[0m" : NULL);
-        bottom_help("A play   B back\nUp/Down move, Left/Right page\nL/R jump 100 episodes\n");
+        snprintf(title, sizeof title, "%s  (%d ép.)", g_show.title, g_neps);
+        draw_list(title, g_neps, sel, ep_row, last ? "\x1b[2mle curseur part après le dernier épisode vu\x1b[0m" : NULL);
+        bottom_help("A lire   B retour\nHaut/Bas bouger, Gauche/Droite page\nL/R sauter 100 épisodes\n");
         u32 k = list_nav(&sel, g_neps, wait_keys());
         if (k & (KEY_B | KEY_START)) return;
         if (k & KEY_A) {
@@ -1152,7 +1315,7 @@ static void show_screen(const anime_t *a)
 
 static void res_row(int i, char *out, int w)
 {
-    if (i >= g_nres) { snprintf(out, w + 1, "%-*s", w, "   ... more results"); return; }   /* the "load more" row */
+    if (i >= g_nres) { snprintf(out, w + 1, "%-*s", w, "   ... plus de résultats"); return; }   /* the "load more" row */
     char t[64], info[24];
     if (g_res[i].dub) snprintf(info, sizeof info, "%d/%d", g_res[i].sub, g_res[i].dub);
     else snprintf(info, sizeof info, "%d", g_res[i].sub);
@@ -1170,7 +1333,7 @@ static int ask_query(void)
     SwkbdState kb;
     char buf[256];
     swkbdInit(&kb, SWKBD_TYPE_WESTERN, 2, sizeof buf - 1);
-    swkbdSetHintText(&kb, "Search anime");
+    swkbdSetHintText(&kb, "Rechercher un anime");
     swkbdSetInitialText(&kb, g_query);
     swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
     if (swkbdInputText(&kb, buf, sizeof buf) != SWKBD_BUTTON_CONFIRM || !buf[0]) return 0;
@@ -1183,9 +1346,9 @@ static int search_more(void)
 {
     char err[200], next[512];
     anime_t *r;
-    busy("loading more results");
+    busy("Chargement d’autres résultats");
     int n = ani_search_page(g_query, g_res_next, &r, next, sizeof next, err, sizeof err);
-    if (n <= 0) { logf_("\x1b[31mmore results: %s\x1b[0m\n", err); return 0; }
+    if (n <= 0) { logf_("\x1b[31mautres résultats : %s\x1b[0m\n", err); return 0; }
     anime_t *nv = realloc(g_res, (g_nres + n) * sizeof *g_res);
     if (!nv) { free(r); g_res_next[0] = 0; return 0; }
     g_res = nv;
@@ -1205,7 +1368,7 @@ static void search_screen(void)
 {
     if (!ask_query()) return;
     char err[200];
-    busy("searching");
+    busy("Recherche");
     free(g_res); g_res = NULL;
     g_nres = ani_search_page(g_query, NULL, &g_res, g_res_next, sizeof g_res_next, err, sizeof err);
     if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\n", con(g_query), err); return; }
@@ -1213,9 +1376,9 @@ static void search_screen(void)
     for (;;) {
         char title[300];
         int rows = g_nres + (g_res_next[0] ? 1 : 0);   /* last row: more results, like the site's endless list */
-        snprintf(title, sizeof title, "Results for \"%s\"", g_query);
-        draw_list(title, rows, sel, res_row, "\x1b[2mnumbers: episodes sub/dub\x1b[0m");
-        bottom_help("A open   B back   X new search\n");
+        snprintf(title, sizeof title, "Résultats pour « %s »", g_query);
+        draw_list(title, rows, sel, res_row, "\x1b[2mnombres : épisodes VOST/doublés\x1b[0m");
+        bottom_help("A ouvrir   B retour   X nouvelle recherche\n");
         u32 raw = wait_keys();
         u32 k = list_nav(&sel, rows, raw);
         if (sel == g_nres && g_res_next[0] && ((raw & (KEY_DOWN | KEY_RIGHT | KEY_R)) || (k & KEY_A))) {
@@ -1237,7 +1400,7 @@ static void hist_row(int i, char *out, int w)
 {
     char t[64];
     fit(t, con(g_hist[i].title), w - 10);
-    snprintf(out, w + 1, "%-*s  ep %s", w - 10, t, g_hist[i].ep);
+    snprintf(out, w + 1, "%-*s  ép %s", w - 10, t, g_hist[i].ep);
 }
 
 /* a 0.1.x entry keeps a hianime slug: find the show on miruro by its title (asking when it is
@@ -1246,19 +1409,19 @@ static void legacy_open(int hi)
 {
     hist_t old = g_hist[hi];
     char err[200];
-    busy("finding the show on the new site");
+    busy("Recherche de l’anime sur le nouveau site");
     free(g_res); g_res = NULL;
     g_nres = ani_search(old.title, &g_res, err, sizeof err);
-    if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\nY removes the entry\n", con(old.title), err); return; }
+    if (g_nres <= 0) { bottom_help(""); logf_("\x1b[31m'%s': %s\x1b[0m\nY retire l’entrée\n", con(old.title), err); return; }
     int pick = -1;
     for (int i = 0; i < g_nres && pick < 0; i++) if (!strcasecmp(g_res[i].title, old.title)) pick = i;
     if (pick < 0) {
         int sel = 0;
         for (;;) {
             char title[300];
-            snprintf(title, sizeof title, "Which one is \"%s\"?", old.title);
-            draw_list(title, g_nres, sel, res_row, "\x1b[2mold history entry: pick the show once\x1b[0m");
-            bottom_help("A this one   B back\n");
+            snprintf(title, sizeof title, "Lequel est « %s » ?", old.title);
+            draw_list(title, g_nres, sel, res_row, "\x1b[2mancienne entrée : choisissez l’anime une fois\x1b[0m");
+            bottom_help("A celui-ci   B retour\n");
             u32 k = list_nav(&sel, g_nres, wait_keys());
             if (k & (KEY_B | KEY_START)) return;
             if (k & KEY_A) { pick = sel; break; }
@@ -1285,16 +1448,16 @@ static int home(void)
         if (g_switch_ui) { g_switch_ui = 0; g_ui_text = 0; save_config(); return 1; }
         load_history();
         if (sel >= g_nhist) sel = g_nhist ? g_nhist - 1 : 0;
-        if (g_nhist) draw_list("ani3ds - continue watching", g_nhist, sel, hist_row, NULL);
+        if (g_nhist) draw_list("ani3ds - reprendre", g_nhist, sel, hist_row, NULL);
         else {
             consoleSelect(&top);
             consoleClear();
-            printf("\x1b[1;1H\x1b[36;1mani3ds " VERSION "\x1b[0m  - ani-cli for the New 3DS\n\n");
-            printf("Nothing watched yet.\n\nPress \x1b[33mX\x1b[0m to search for an anime.\n");
+            printf("\x1b[1;1H\x1b[36;1mani3ds " VERSION "\x1b[0m  - ani-cli pour New 3DS\n\n");
+            printf("Rien regardé pour l’instant.\n\nAppuyez sur \x1b[33mX\x1b[0m pour chercher un anime.\n");
             present();
         }
-        bottom_help(g_nhist ? "A continue   X search\nY remove from history\nSTART exit\nSELECT graphical interface\nSettings: tap below\n"
-                            : "X search\nSTART exit\nSELECT graphical interface\nSettings: tap below\n");
+        bottom_help(g_nhist ? "A reprendre   X rechercher\nY retirer de l’historique\nSTART quitter\nSELECT interface graphique\nRéglages : touchez en bas\n"
+                            : "X rechercher\nSTART quitter\nSELECT interface graphique\nRéglages : touchez en bas\n");
         u32 raw = wait_keys();
         if (g_switch_ui) continue;
         u32 k = list_nav(&sel, g_nhist, raw & ~(KEY_L | KEY_R));
@@ -1339,13 +1502,13 @@ int main(int argc, char **argv)
     net_log = logf_;
 
     consoleSelect(&bot);
-    printf("ani3ds starting...\n");
+    printf("ani3ds démarre...\n");
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    if (!n3ds) printf("\x1b[31mThis is not a New 3DS: video needs the\nNew 3DS hardware decoder.\x1b[0m\n");
+    if (!n3ds) printf("\x1b[31mCe n’est pas une New 3DS : la vidéo a\nbesoin de son décodeur matériel.\x1b[0m\n");
     u32 *socbuf = memalign(0x1000, SOC_SIZE);
     Result rc = socbuf ? socInit(socbuf, SOC_SIZE) : -1;
-    if (R_FAILED(rc)) printf("\x1b[31msocInit failed: %08lx\x1b[0m\n", (unsigned long)rc);
+    if (R_FAILED(rc)) printf("\x1b[31méchec de socInit : %08lx\x1b[0m\n", (unsigned long)rc);
     {   /* TLS randomness: the portlib's mbedtls_hardware_poll takes it from ssl:C (and does not
          * check errors), so that service must be open before the first https request */
         Result sr = sslcInit(0);
@@ -1354,14 +1517,14 @@ int main(int argc, char **argv)
         int nz = 0;
         for (int i = 0; i < 16; i++) nz |= rb[i];
         app_log("ssl:C %08lx, random %08lx %s", (unsigned long)sr, (unsigned long)gr, nz ? "ok" : "EMPTY");
-        if (R_FAILED(sr) || R_FAILED(gr) || !nz) printf("\x1b[31mno secure random numbers (ssl:C)\x1b[0m\n");
+        if (R_FAILED(sr) || R_FAILED(gr) || !nz) printf("\x1b[31mpas de nombres aléatoires sûrs (ssl:C)\x1b[0m\n");
     }
     acInit();                    /* Wi-Fi status, to wait for the access point after sleep */
     ptmuInit();                  /* lid state: the player pauses while it is closed */
     aptSetSleepAllowed(true);    /* closing the lid sleeps; playback continues when it opens */
     u64 t0 = osGetTime();
-    if (net_init("romfs:/ca-bundle")) printf("\x1b[31mnetwork init failed\x1b[0m\n");
-    printf("ready (%.1fs)\n", (osGetTime() - t0) / 1000.0);
+    if (net_init("romfs:/ca-bundle")) printf("\x1b[31méchec de l’initialisation réseau\x1b[0m\n");
+    printf("prêt (%.1f s)\n", (osGetTime() - t0) / 1000.0);
     int checked = tls_check_run();
 
     while (!checked && !aptShouldClose()) {   /* the graphical or the classic interface, switchable in either */

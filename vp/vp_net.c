@@ -98,7 +98,7 @@ void vp_net_startup_end(void) { g_opening = 0; }
 const char *vp_net_startup_error(void) {
     if (!g_opening) return NULL;
     if (g_open_tls) return "TLS handshake failed";
-    if ((u32)((u32)osGetTime() - g_open_start) >= 45000) return "stream opening timed out";
+    if ((u32)((u32)osGetTime() - g_open_start) >= 45000) return "ouverture du flux trop longue";
     return NULL;
 }
 int vp_net_should_abort(void) { return vp_net_abort || vp_net_startup_error() != NULL; }
@@ -189,7 +189,7 @@ static void dl_thread(void *arg)
     if (!e) {
         LightLock_Lock(&s->lock);
         s->err = CURLE_OUT_OF_MEMORY;
-        snprintf(s->errbuf, sizeof s->errbuf, "curl init failed");
+        snprintf(s->errbuf, sizeof s->errbuf, "échec de l’initialisation de curl");
         s->done = s->headers = 1;
         CondVar_Broadcast(&s->cv);
         LightLock_Unlock(&s->lock);
@@ -268,7 +268,7 @@ static int start_request(vstream *s, int64_t off)
     if (!s->th) {
         s->err = CURLE_OUT_OF_MEMORY;
         s->done = s->headers = 1;
-        snprintf(s->errbuf, sizeof s->errbuf, "cannot start download thread");
+        snprintf(s->errbuf, sizeof s->errbuf, "impossible de lancer le téléchargement");
         return -1;
     }
     return 0;

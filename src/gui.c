@@ -198,11 +198,11 @@ static void job_main(void *arg)
             if (n > 0) free(r);
         }
         j->rc = j->neps > 0 ? 0 : -1;
-        if (j->rc && !j->err[0]) snprintf(j->err, sizeof j->err, "no episodes found");
+        if (j->rc && !j->err[0]) snprintf(j->err, sizeof j->err, "aucun épisode trouvé");
         break;
     case J_SUBSCAN: {
         CURL *worker = curl_easy_init();
-        if (!worker) { j->rc = -1; snprintf(j->err, sizeof j->err, "cannot start subtitle scan"); break; }
+        if (!worker) { j->rc = -1; snprintf(j->err, sizeof j->err, "impossible de lancer l’analyse des sous-titres"); break; }
         int requested = 0;
         for (int i = 0; i < j->scan_count && !j->cancel; i++) {
             if (j->scan_result[i] < 0) {
@@ -259,7 +259,7 @@ static void job_go(job_t *j)
     APT_CheckNew3DS(&n3ds);
     j->th = threadCreate(job_main, j, 96 * 1024, prio + 1, n3ds ? 2 : -2, false);
     if (!j->th) j->th = threadCreate(job_main, j, 96 * 1024, prio + 1, -2, false);
-    if (!j->th) { j->rc = -1; snprintf(j->err, sizeof j->err, "cannot start a thread"); j->done = 1; }
+    if (!j->th) { j->rc = -1; snprintf(j->err, sizeof j->err, "impossible de démarrer une tâche"); j->done = 1; }
 }
 
 static void job_free(job_t *j)
@@ -281,7 +281,7 @@ static int g_tab;
 /* home: "continue watching" (history) + the site's sections */
 enum { SH_CONT, SH_SPOT, SH_SUB, SH_DUB, SH_AIR, SH_UP, SH_N };
 static const char *const k_shelf[SH_N] = {
-    "Continue watching", "Spotlight", "New episodes \xc2\xb7 Sub", "New episodes \xc2\xb7 Dub", "Airing now", "Upcoming",
+    "Reprendre", "À la une", "Nouveaux épisodes · VOST", "Nouveaux épisodes · Doublés", "En cours de diffusion", "Bientôt",
 };
 typedef struct { int kind; anime_t *v; int n, sel; scr_t sx; } shelf_t;
 static shelf_t g_sh[SH_N];
@@ -516,7 +516,7 @@ static void home_done(job_t *j)
         snprintf(g_home_err, sizeof g_home_err, "%s", j->err);
     } else {
         char m[260];
-        snprintf(m, sizeof m, "Refresh failed: %s", j->err);
+        snprintf(m, sizeof m, "Échec de l’actualisation : %s", j->err);
         toast(m, 1);
     }
     build_shelves();
@@ -527,7 +527,7 @@ static void search_start(const char *q)
 {
     snprintf(g_q, sizeof g_q, "%s", q);
     job_t *j = job_new(J_SEARCH);
-    if (!j) { toast("Busy, try again in a moment", 1); return; }
+    if (!j) { toast("Occupé, réessayez dans un instant", 1); return; }
     snprintf(j->q, sizeof j->q, "%s", q);
     g_jsearch = j;
     g_res_st = 1;
@@ -598,7 +598,7 @@ static void ask_search(void)
     SwkbdState kb;
     char buf[256];
     swkbdInit(&kb, SWKBD_TYPE_WESTERN, 2, sizeof buf - 1);
-    swkbdSetHintText(&kb, "Search anime");
+    swkbdSetHintText(&kb, "Rechercher un anime");
     swkbdSetInitialText(&kb, g_q);
     swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
     if (swkbdInputText(&kb, buf, sizeof buf) == SWKBD_BUTTON_CONFIRM && buf[0]) {
@@ -660,7 +660,7 @@ static void show_open(const anime_t *a)
         return;
     }
     job_t *j = job_new(J_SHOW);
-    if (!j) { g_show_st = -1; snprintf(g_show_err, sizeof g_show_err, "busy, try again"); return; }
+    if (!j) { g_show_st = -1; snprintf(g_show_err, sizeof g_show_err, "occupé, réessayez"); return; }
     j->a = *a;
     g_jshow = j;
     job_go(j);
@@ -714,7 +714,7 @@ static void open_entry(const anime_t *a, int hist_idx)
             g_legacy = hist_idx;
             search_start(g_hist[hist_idx].title);
             g_legacy = hist_idx;
-            toast("Old history entry: pick the show once", 0);
+            toast("Ancienne entrée : choisissez l’anime une fois", 0);
             return;
         }
     }
@@ -743,12 +743,12 @@ static void legacy_fix(const anime_t *a)
 static void scan_start(void)
 {
     if (g_show_st != 2 || g_neps < 1) return;
-    if (g_jscan) { toast("Subtitle scan is already running", 0); return; }
+    if (g_jscan) { toast("Analyse des sous-titres déjà en cours", 0); return; }
     int retry = 0;
     for (int k = 0; g_subscan && k < g_scan_count; ++k)
         if (g_subscan[k] < 0) retry = 1;
     job_t *j = job_new(J_SUBSCAN);
-    if (!j) { toast("Busy, try the subtitle scan again", 1); return; }
+    if (!j) { toast("Occupé, relancez l’analyse des sous-titres", 1); return; }
     int page_size = ep_page_size();
     int page_count = g_neps - g_erange < page_size ? g_neps - g_erange : page_size;
     j->scan_ep = calloc((size_t)page_count, sizeof *j->scan_ep);
@@ -756,7 +756,7 @@ static void scan_start(void)
     j->found_langs = calloc(SUB_LANGUAGE_MAX, sizeof *j->found_langs);
     if (!j->scan_ep || !j->scan_result || !j->found_langs) {
         j->done = 1;
-        toast("Not enough memory to scan subtitles", 1);
+        toast("Pas assez de mémoire pour l’analyse", 1);
         return;
     }
     j->a = g_show;
@@ -814,7 +814,7 @@ static void set_change(int i, int v)   /* v: option 0 / 1, or -1 / +1 for the si
     case ST_PICS: g_pics = v == 2 ? !g_pics : !v; img_enable(g_pics); break;
     case ST_LOG:
         if (app_set_logging(v == 2 ? !vp_debug : !v) < 0) {
-            toast("Could not open log.txt", 1);
+            toast("Impossible d’ouvrir log.txt", 1);
             return;
         }
         break;
@@ -875,7 +875,7 @@ static void meta_line(const anime_t *a, char *b, size_t cap)
 #define ADD(...) do { if (n && n + 4 < cap) n += snprintf(b + n, cap - n, " \xc2\xb7 "); if (n < cap) n += snprintf(b + n, cap - n, __VA_ARGS__); } while (0)
     if (a->type[0]) ADD("%s", a->type);
     if (a->season[0]) ADD("%s", a->season);
-    if (a->eps > 1) ADD("%d eps", a->eps);
+    if (a->eps > 1) ADD("%d ép.", a->eps);
     if (a->dur > 0) ADD("%d min", a->dur);
     if (a->studio[0]) ADD("%s", a->studio);
 #undef ADD
@@ -887,7 +887,7 @@ static float chips(const anime_t *a, float x, float y)
     float x0 = x;
     if (a->score > 0) { snprintf(t, sizeof t, "\xe2\x98\x85 %d.%d", a->score / 10, a->score % 10); x += pill(x, y, t, RGBA(0x000000, 160), RGB(C_GOLD), S_TINY) + 4; }
     if (a->status[0]) x += pill(x, y, a->status, RGBA(0x000000, 160), RGB(C_SUB), S_TINY) + 4;
-    if (a->sub > 0) { snprintf(t, sizeof t, "SUB %d", a->sub); x += pill(x, y, t, RGBA(C_ACCD, 230), RGB(C_TEXT), S_TINY) + 4; }
+    if (a->sub > 0) { snprintf(t, sizeof t, "VOST %d", a->sub); x += pill(x, y, t, RGBA(C_ACCD, 230), RGB(C_TEXT), S_TINY) + 4; }
     if (a->dub > 0) { snprintf(t, sizeof t, "DUB %d", a->dub); x += pill(x, y, t, RGBA(0x9a5418, 230), RGB(C_TEXT), S_TINY) + 4; }
     return x - x0;
 }
@@ -964,20 +964,20 @@ static void top_empty(const char *section, const char *l1, const char *l2)
 static void top_settings(void)
 {
     gx_vgrad(0, 0, TOP_W, SCR_H, RGB(0x15142a), RGB(C_BG));
-    top_bar("Settings");
+    top_bar("Réglages");
     float y = 30;
     gx_text(16, y, S_TITLE, RGB(C_TEXT), "ani3ds " VERSION);
     y += gx_line_h(S_TITLE);
-    gx_text(16, y, S_SMALL, RGB(C_SUB), "ani-cli for the New 3DS \xc2\xb7 source: miruro.cx \xc2\xb7 GPL-3.0");
+    gx_text(16, y, S_SMALL, RGB(C_SUB), "ani-cli pour New 3DS · source : miruro.cx · GPL-3.0");
     y += gx_line_h(S_SMALL) + 10;
     static const char *const help[] = {
-        "Browsing", "A open, B back, L / R tabs, X search",
-        "", "Touch twice to open; drag to scroll. SELECT: classic interface",
-        "Anime page", "A play, Y details, X scan subtitles, L / R +100 episodes",
-        "", "X checks unwatched episodes. Green has your language; red lacks it.",
-        "", "Current/unfinished episodes are checked. Change language, then scan again.",
-        "Playback", "A pause, B stop, Left / Right 10 s, L / R 1 min, X next",
-        "", "Y subtitles, Up / Down size, START seek, SELECT lower screen",
+        "Navigation", "A ouvrir, B retour, L / R onglets, X rechercher",
+        "", "Toucher 2 fois : ouvrir, glisser : défiler, SELECT : mode texte",
+        "Page anime", "A lire, Y détails, X analyse ST, L / R ±100 ép.",
+        "", "X : ép. non vus – vert = langue dispo, rouge = absente",
+        "", "Changé de langue ? Relancez l’analyse avec X.",
+        "Lecture", "A pause, B stop, ← / → 10 s, L / R 1 min, X suivant",
+        "", "Y ST, ↑ / ↓ taille, START aller à, SELECT écran bas",
     };
     for (size_t i = 0; i < sizeof help / sizeof *help; i += 2) {
         if (help[i][0]) { y += 4; gx_text(16, y, S_SMALL, RGB(C_ACC), help[i]); }
@@ -1002,16 +1002,16 @@ static void top_show(void)
     if (a->genres[0]) { gx_text_fit(tx, y, S_SMALL, RGB(0xc8c8d2), a->genres, tw); y += gx_line_h(S_SMALL); }
     if (a->next_ep > 0 && a->next_at[0]) {
         char n[64];
-        snprintf(n, sizeof n, "Episode %d airs %s", a->next_ep, a->next_at);
+        snprintf(n, sizeof n, "Épisode %d : %s", a->next_ep, a->next_at);
         gx_text_fit(tx, y, S_SMALL, RGB(0xc8c8d2), n, tw);
     }
 
     float py = cy + ch + 8;   /* panel: tabs */
     const episode_t *e = g_show_st == 2 && g_esel < g_neps ? &g_eps[g_esel] : NULL;
-    char etab[40] = "Episode";
-    if (e) snprintf(etab, sizeof etab, "Episode %s", e->num);
-    float w0 = gx_text_w("Overview", S_BODY), w1 = gx_text_w(etab, S_BODY);
-    gx_text(14, py, S_BODY, RGB(g_panel ? C_DIM : C_TEXT), "Overview");
+    char etab[40] = "Épisode";
+    if (e) snprintf(etab, sizeof etab, "Épisode %s", e->num);
+    float w0 = gx_text_w("Résumé", S_BODY), w1 = gx_text_w(etab, S_BODY);
+    gx_text(14, py, S_BODY, RGB(g_panel ? C_DIM : C_TEXT), "Résumé");
     gx_text(30 + w0, py, S_BODY, RGB(g_panel ? C_TEXT : C_DIM), etab);
     gx_rect(g_panel ? 30 + w0 : 14, py + gx_line_h(S_BODY) + 1, g_panel ? w1 : w0, 2, RGB(C_ACC));
     char scan_label[64];
@@ -1023,11 +1023,11 @@ static void top_show(void)
         for (int k = 0; k < g_scan_count; ++k) unknown += g_subscan[k] < 0;
         int limited = 0;
         for (int k = 0; k < g_scan_count; ++k) limited |= g_subscan[k] == -3;
-        if (limited) snprintf(scan_label, sizeof scan_label, "Site limit - X retry later");
-        else if (unknown) snprintf(scan_label, sizeof scan_label, "%d unknown - X retry", unknown);
-        else snprintf(scan_label, sizeof scan_label, "%s checked", g_sub_lang);
+        if (limited) snprintf(scan_label, sizeof scan_label, "Limite du site – X plus tard");
+        else if (unknown) snprintf(scan_label, sizeof scan_label, "%d inconnus – X réessayer", unknown);
+        else snprintf(scan_label, sizeof scan_label, "%s vérifié", g_sub_lang);
     }
-    else snprintf(scan_label, sizeof scan_label, "X scan subs");
+    else snprintf(scan_label, sizeof scan_label, "X analyser les ST");
     gx_text_r(TOP_W - 12, py + 2, S_TINY, RGB(0xc8c8d2), scan_label);
     float y2 = py + gx_line_h(S_BODY) + 7;
 
@@ -1035,7 +1035,7 @@ static void top_show(void)
     if (g_show_st < 0) { gx_text_wrap(14, y2, S_BODY, RGB(C_RED), g_show_err, TOP_W - 28, 3); return; }
     if (!g_panel || !e) {
         int lines = (int)((SCR_H - 3 - y2) / gx_line_h(S_SMALL));
-        gx_text_wrap(14, y2, S_SMALL, RGB(0xe0e0e8), a->desc[0] ? a->desc : "No synopsis.", TOP_W - 28, lines);
+        gx_text_wrap(14, y2, S_SMALL, RGB(0xe0e0e8), a->desc[0] ? a->desc : "Pas de synopsis.", TOP_W - 28, lines);
         return;
     }
     float ex = 14;
@@ -1051,10 +1051,10 @@ static void top_show(void)
     size_t n = 0;
     if (e->dur > 0) n += snprintf(info + n, sizeof info - n, "%d min", (e->dur + 30) / 60);
     if (e->air[0]) n += snprintf(info + n, sizeof info - n, "%s%s", n ? " \xc2\xb7 " : "", e->air);
-    if (e->filler) n += snprintf(info + n, sizeof info - n, "%sFiller", n ? " \xc2\xb7 " : "");
-    if (g_esel == g_last_idx) n += snprintf(info + n, sizeof info - n, "%sWatched last", n ? " \xc2\xb7 " : "");
+    if (e->filler) n += snprintf(info + n, sizeof info - n, "%sHors-série", n ? " \xc2\xb7 " : "");
+    if (g_esel == g_last_idx) n += snprintf(info + n, sizeof info - n, "%sVu en dernier", n ? " \xc2\xb7 " : "");
     if (e->title[0]) ey += gx_text_wrap(ex, ey, S_BODY, RGB(C_TEXT), e->title, ew, 2) * gx_line_h(S_BODY);
-    else { char t[32]; snprintf(t, sizeof t, "Episode %s", e->num); gx_text(ex, ey, S_BODY, RGB(C_TEXT), t); ey += gx_line_h(S_BODY); }
+    else { char t[32]; snprintf(t, sizeof t, "Épisode %s", e->num); gx_text(ex, ey, S_BODY, RGB(C_TEXT), t); ey += gx_line_h(S_BODY); }
     if (info[0]) { gx_text_fit(ex, ey, S_TINY, RGB(e->filler ? C_ORANGE : C_DIM), info, ew); ey += gx_line_h(S_TINY) + 2; }
     float dy = ey;
     int lines = (int)((SCR_H - 3 - dy) / gx_line_h(S_TINY));
@@ -1064,7 +1064,7 @@ static void top_show(void)
 /* ------------------------------------------------------------ bottom screen */
 static void tab_bar(void)
 {
-    static const char *const names[TAB_N] = { "Home", "Search", "History", "Settings" };
+    static const char *const names[TAB_N] = { "Accueil", "Recherche", "Historique", "Réglages" };
     gx_rect(0, 0, BOT_W, TAB_H, RGB(C_PANEL));
     gx_rect(0, TAB_H, BOT_W, 1, RGB(C_LINE));
     float w = (BOT_W - 24) / (float)TAB_N;
@@ -1083,8 +1083,8 @@ static void card_badge(const shelf_t *s, int i, float x, float y)
 {
     char b[24] = "";
     const anime_t *a = &s->v[i];
-    if (s->kind == SH_CONT && i < g_nhist) snprintf(b, sizeof b, "EP %s", g_hist[i].ep);
-    else if (a->latest > 0) snprintf(b, sizeof b, "EP %d", a->latest);
+    if (s->kind == SH_CONT && i < g_nhist) snprintf(b, sizeof b, "ÉP %s", g_hist[i].ep);
+    else if (a->latest > 0) snprintf(b, sizeof b, "ÉP %d", a->latest);
     else if (a->type[0] && strcmp(a->type, "TV")) snprintf(b, sizeof b, "%s", a->type);
     if (b[0]) pill(x + 3, y + 3, b, RGBA(0x000000, 190), RGB(C_TEXT), S_TINY);
 }
@@ -1118,9 +1118,9 @@ static void bot_home(void)
         spinner(BOT_W / 2, ey + 26 + CARD_H / 2, 10, C_ACC);
     } else if (g_home_st < 0) {
         gx_rrect(10, ey + 8, BOT_W - 20, 70, 8, RGB(C_PANEL));
-        gx_text(20, ey + 16, S_BODY, RGB(C_RED), "Could not load miruro.cx");
+        gx_text(20, ey + 16, S_BODY, RGB(C_RED), "Impossible de charger miruro.cx");
         gx_text_fit(20, ey + 34, S_SMALL, RGB(C_SUB), g_home_err, BOT_W - 40);
-        float w = pill(20, ey + 52, "Y  Retry", RGB(C_ACC), RGB(C_TEXT), S_SMALL);
+        float w = pill(20, ey + 52, "Y  Réessayer", RGB(C_ACC), RGB(C_TEXT), S_SMALL);
         hit(10, ey + 8, BOT_W - 20, 70, H_RETRY, 0);
         (void)w;
     }
@@ -1135,13 +1135,13 @@ static void bot_search(void)
     gx_circle(27, by + 13, 6, RGB(C_SUB));        /* magnifier */
     gx_circle(27, by + 13, 4.2f, RGB(g_rsel < 0 ? C_PANEL2 : C_PANEL));
     C2D_DrawLine(31, by + 17, RGB(C_SUB), 36, by + 22, RGB(C_SUB), 2.5f, 0);
-    gx_text_fit(42, by + 6, S_BODY, RGB(g_q[0] ? C_TEXT : C_DIM), g_q[0] ? g_q : "Search anime\xe2\x80\xa6", BOT_W - 64);
+    gx_text_fit(42, by + 6, S_BODY, RGB(g_q[0] ? C_TEXT : C_DIM), g_q[0] ? g_q : "Rechercher un anime…", BOT_W - 64);
     hit(10, by, BOT_W - 20, 28, H_SBAR, 0);
     float gy = by + 40;
     if (g_res_st == 1) { spinner(BOT_W / 2, gy + 40, 10, C_ACC); return; }
     if (g_res_st < 0) { gx_text_wrap(16, gy, S_BODY, RGB(C_RED), g_res_err, BOT_W - 32, 3); return; }
     if (!g_nres) {
-        gx_text_c(BOT_W / 2, gy + 20, S_BODY, RGB(C_SUB), "Tap the bar or press X to search");
+        gx_text_c(BOT_W / 2, gy + 20, S_BODY, RGB(C_SUB), "Touchez la barre ou appuyez sur X");
         return;
     }
     float m = (BOT_W - 4 * GRID_W - 3 * 8) / 2.0f;
@@ -1160,8 +1160,8 @@ static void bot_history(void)
 {
     float top = TAB_H + 1, y0 = top + 6 - g_hist_sy.v;
     if (!g_nhist) {
-        gx_text_c(BOT_W / 2, 100, S_BODY, RGB(C_SUB), "Nothing watched yet");
-        gx_text_c(BOT_W / 2, 122, S_SMALL, RGB(C_DIM), "Press X to search for an anime");
+        gx_text_c(BOT_W / 2, 100, S_BODY, RGB(C_SUB), "Rien regardé pour l’instant");
+        gx_text_c(BOT_W / 2, 122, S_SMALL, RGB(C_DIM), "Appuyez sur X pour chercher un anime");
         return;
     }
     for (int i = 0; i < g_nhist; i++) {
@@ -1173,7 +1173,7 @@ static void bot_history(void)
         cover(&g_cont[i], 16, y + 4, 33, HROW_H - 14);
         gx_text_wrap(58, y + 6, S_BODY, RGB(C_TEXT), g_hist[i].title, BOT_W - 58 - 46, 2);
         char e[40];
-        snprintf(e, sizeof e, "Episode %s", g_hist[i].ep);
+        snprintf(e, sizeof e, "Épisode %s", g_hist[i].ep);
         gx_text(58, y + HROW_H - 22, S_SMALL, RGB(C_ACC), e);
         float bx = BOT_W - 44;   /* remove */
         gx_circle(bx + 16, y + (HROW_H - 6) / 2, 11, RGB(f ? C_PANEL : C_PANEL2));
@@ -1196,8 +1196,8 @@ static void seg2(float x, float y, float w, const char *a, const char *b, int fi
 static void bot_settings(void)
 {
     static const char *const names[ST_N] = {
-        "Audio", "Subtitles", "Subtitle language", "Max quality", "Top screen",
-        "Subtitle size", "Cover pictures", "Debug logging", "Interface",
+        "Audio", "Sous-titres", "Langue des sous-titres", "Qualité max", "Écran du haut",
+        "Taille des sous-titres", "Jaquettes", "Journal de débogage", "Interface",
     };
     float y = TAB_H + 4, rh = 23;
     for (int i = 0; i < ST_N; i++, y += rh) {
@@ -1206,8 +1206,8 @@ static void bot_settings(void)
         gx_text(14, y + 3, S_BODY, RGB(f ? C_TEXT : C_SUB), names[i]);
         float x = BOT_W - 12 - 2 * 62;
         switch (i) {
-        case ST_MODE: seg2(x, y, 62, "Sub", "Dub", !strcmp(g_mode, "sub"), i); break;
-        case ST_SUBS: seg2(x, y, 62, "On", "Off", g_subs_on, i); break;
+        case ST_MODE: seg2(x, y, 62, "VOST", "Doublé", !strcmp(g_mode, "sub"), i); break;
+        case ST_SUBS: seg2(x, y, 62, "Oui", "Non", g_subs_on, i); break;
         case ST_LANG:
             gx_rrect(x, y, 124, 22, 11, RGB(C_PANEL2));
             gx_text_c(x + 14, y + 2, S_BODY, RGB(C_TEXT), "-");
@@ -1221,7 +1221,7 @@ static void bot_settings(void)
         case ST_WIDE: seg2(x, y, 62, "400 px", "800 px", !g_wide, i); break;
         case ST_SUBSIZE: {
             char t[16];
-            snprintf(t, sizeof t, "%d%%", g_subsize);
+            snprintf(t, sizeof t, "%d %%", g_subsize);
             gx_rrect(x, y, 124, 22, 11, RGB(C_PANEL2));
             gx_text_c(x + 14, y + 2, S_BODY, RGB(C_TEXT), "-");
             gx_text_c(x + 62, y + 4, S_SMALL, RGB(C_TEXT), t);
@@ -1231,10 +1231,10 @@ static void bot_settings(void)
             hit(x + 84, y, 40, 22, H_SET, i << 4 | 3);
             break;
         }
-        case ST_PICS: seg2(x, y, 62, "On", "Off", g_pics, i); break;
-        case ST_LOG: seg2(x, y, 62, "On", "Off", vp_debug, i); break;
+        case ST_PICS: seg2(x, y, 62, "Oui", "Non", g_pics, i); break;
+        case ST_LOG: seg2(x, y, 62, "Oui", "Non", vp_debug, i); break;
         case ST_UI:
-            seg2(x, y, 62, "Graphic", "Classic", 1, i);
+            seg2(x, y, 62, "Graphique", "Classique", 1, i);
             gx_text(14 + gx_text_w(names[i], S_BODY) + 6, y + 5, S_TINY, RGB(C_DIM), "SELECT");
             break;
         }
@@ -1265,10 +1265,10 @@ static void bot_show(void)
         }
     } else if (g_show_st == 1) {
         spinner(BOT_W / 2, 140, 10, C_ACC);
-        gx_text_c(BOT_W / 2, 160, S_SMALL, RGB(C_SUB), "Loading episodes\xe2\x80\xa6");
+        gx_text_c(BOT_W / 2, 160, S_SMALL, RGB(C_SUB), "Chargement des épisodes…");
     } else {
         gx_text_wrap(16, 90, S_BODY, RGB(C_RED), g_show_err, BOT_W - 32, 3);
-        pill(16, 140, "Y  Retry", RGB(C_ACC), RGB(C_TEXT), S_SMALL);
+        pill(16, 140, "Y  Réessayer", RGB(C_ACC), RGB(C_TEXT), S_SMALL);
         hit(10, 85, BOT_W - 20, 80, H_RETRY, 0);
     }
 
@@ -1287,14 +1287,14 @@ static void bot_show(void)
     float sx = BOT_W - 86;
     gx_rrect(sx, 5, 80, 20, 10, RGB(C_PANEL2));
     gx_rrect(dub ? sx + 40 : sx, 5, 40, 20, 10, RGB(dub ? C_ORANGE : C_ACC));
-    gx_text_c(sx + 20, 8, S_TINY, RGB(C_TEXT), "SUB");
+    gx_text_c(sx + 20, 8, S_TINY, RGB(C_TEXT), "VOST");
     gx_text_c(sx + 60, 8, S_TINY, RGB(g_show.dub || dub ? C_TEXT : C_DIM), "DUB");
     hit(sx, 0, 40, 30, H_MODE, 0);
     hit(sx + 40, 0, 40, 30, H_MODE, 1);
 
     if (g_show_st == 2 && g_esel < g_neps) {
         char t[48];
-        snprintf(t, sizeof t, "%s  Episode %s", g_esel == g_last_idx + 1 && g_last_idx >= 0 ? "Continue" : "Play", g_eps[g_esel].num);
+        snprintf(t, sizeof t, "%s  Épisode %s", g_esel == g_last_idx + 1 && g_last_idx >= 0 ? "Reprendre" : "Lire", g_eps[g_esel].num);
         float pw = gx_text_w(t, S_BODY) + 40;
         gx_rrect(10, 36, pw, 26, 13, RGB(C_ACC));
         gx_tri(22, 42, 22, 56, 33, 49, RGB(C_TEXT));
@@ -1313,7 +1313,7 @@ static void bot_show(void)
             hit(rx + rw / 2, 36, rw / 2, 26, H_RANGE, 1);
         } else {
             char c[24];
-            snprintf(c, sizeof c, "%d episodes", g_neps);
+            snprintf(c, sizeof c, "%d épisodes", g_neps);
             gx_text_r(BOT_W - 12, 43, S_SMALL, RGB(C_DIM), c);
         }
     }
@@ -1324,11 +1324,11 @@ static void overlays(void)
     if (g_busy) {
         gx_rect(0, 0, BOT_W, SCR_H, RGBA(0x000000, 170));
         gx_rrect(30, 78, BOT_W - 60, 84, 12, RGB(C_PANEL2));
-        char t[64] = "Getting the video";
-        if (g_show_st == 2 && g_esel < g_neps) snprintf(t, sizeof t, "Episode %s", g_eps[g_esel].num);
+        char t[64] = "Récupération de la vidéo";
+        if (g_show_st == 2 && g_esel < g_neps) snprintf(t, sizeof t, "Épisode %s", g_eps[g_esel].num);
         gx_text_c(BOT_W / 2, 92, S_H, RGB(C_TEXT), t);
         gx_text_c(BOT_W / 2, 116, S_SMALL, RGB(C_SUB), g_busy);
-        gx_text_c(BOT_W / 2, 136, S_TINY, RGB(C_DIM), "B is ignored until the stream opens");
+        gx_text_c(BOT_W / 2, 136, S_TINY, RGB(C_DIM), "B est ignoré tant que la vidéo n’est pas ouverte");
         return;
     }
     if (g_toast[0] && now_ms() < g_toast_end) {
@@ -1345,9 +1345,9 @@ static void overlays(void)
         gx_rrect(24, 64, BOT_W - 48, 112, 12, RGB(C_PANEL2));
         gx_text_wrap(40, 78, S_BODY, RGB(C_TEXT), g_modal_text, BOT_W - 80, 3);
         gx_rrect(40, 136, 110, 28, 14, RGB(C_ACC));
-        gx_text_c(95, 141, S_BODY, RGB(C_TEXT), "A  Yes");
+        gx_text_c(95, 141, S_BODY, RGB(C_TEXT), "A  Oui");
         gx_rrect(BOT_W - 150, 136, 110, 28, 14, RGB(C_PANEL));
-        gx_text_c(BOT_W - 95, 141, S_BODY, RGB(C_TEXT), "B  No");
+        gx_text_c(BOT_W - 95, 141, S_BODY, RGB(C_TEXT), "B  Non");
         g_nhits = 0;   /* only the dialog takes taps */
         hit(40, 136, 110, 28, H_YES, 0);
         hit(BOT_W - 150, 136, 110, 28, H_NO, 0);
@@ -1378,22 +1378,22 @@ static void render(void)
         int hi;
         const anime_t *a = home_focus(&hi);
         char note[64] = "";
-        if (a && hi >= 0) snprintf(note, sizeof note, "Continue \xc2\xb7 Episode %s", g_hist[hi].ep);
-        else if (a && a->latest > 0) snprintf(note, sizeof note, "New: Episode %d", a->latest);
-        if (a) top_entry(details(a), "Home", note);
-        else top_empty("Home", g_home_st == 1 ? "Loading miruro.cx\xe2\x80\xa6" : "Welcome", "X search");
+        if (a && hi >= 0) snprintf(note, sizeof note, "Reprendre · Épisode %s", g_hist[hi].ep);
+        else if (a && a->latest > 0) snprintf(note, sizeof note, "Nouveau : épisode %d", a->latest);
+        if (a) top_entry(details(a), "Accueil", note);
+        else top_empty("Accueil", g_home_st == 1 ? "Chargement de miruro.cx…" : "Bienvenue", "X rechercher");
         break;
     }
     case TAB_SEARCH:
-        if (g_rsel >= 0 && g_rsel < g_nres) top_entry(details(&g_res[g_rsel]), "Search", NULL);
-        else top_empty("Search", g_res_st == 1 ? "Searching\xe2\x80\xa6" : "Search miruro.cx", "Type a title, results show up below");
+        if (g_rsel >= 0 && g_rsel < g_nres) top_entry(details(&g_res[g_rsel]), "Recherche", NULL);
+        else top_empty("Recherche", g_res_st == 1 ? "Recherche…" : "Rechercher sur miruro.cx", "Tapez un titre, les résultats s’affichent en bas");
         break;
     case TAB_HISTORY:
         if (g_hsel < g_nhist) {
             char note[64];
-            snprintf(note, sizeof note, "Continue \xc2\xb7 Episode %s", g_hist[g_hsel].ep);
-            top_entry(details(&g_cont[g_hsel]), "History", note);
-        } else top_empty("History", "Nothing watched yet", NULL);
+            snprintf(note, sizeof note, "Reprendre · Épisode %s", g_hist[g_hsel].ep);
+            top_entry(details(&g_cont[g_hsel]), "Historique", note);
+        } else top_empty("Historique", "Rien regardé pour l’instant", NULL);
         break;
     default:
         top_settings();
@@ -1461,7 +1461,7 @@ static int job_poll(void)
             g_scan_progress = j->scan_progress;
             if (j->rc || j->cancel || j->scan_progress < j->scan_count) {
                 g_scan_progress = g_scan_count = 0;
-                if (j->rc) toast(j->err[0] ? j->err : "Subtitle scan failed", 1);
+                if (j->rc) toast(j->err[0] ? j->err : "Échec de l’analyse des sous-titres", 1);
             } else {
                 g_subscan = j->scan_result;
                 j->scan_result = NULL;
@@ -1546,7 +1546,7 @@ static void do_modal(int yes)
 static void ask_remove(int i)
 {
     char t[260];
-    snprintf(t, sizeof t, "Remove \"%s\" from the history?", g_hist[i].title);
+    snprintf(t, sizeof t, "Retirer « %s » de l’historique ?", g_hist[i].title);
     modal(M_HDEL, i, t);
 }
 
@@ -1582,7 +1582,7 @@ static void tap(int x, int y)
     case H_PLAY: play_selected(); break;
     case H_SUBSCAN: scan_start(); break;
     case H_MODE:
-        if (a == 1 && !g_show.dub && strcmp(g_mode, "dub")) { toast("No dub listed for this show", 1); break; }
+        if (a == 1 && !g_show.dub && strcmp(g_mode, "dub")) { toast("Pas de version doublée pour cet anime", 1); break; }
         set_change(ST_MODE, a);
         break;
     case H_EP: if (g_esel == a) { play_selected(); } else ep_select(a, 1); break;
@@ -1652,7 +1652,7 @@ static void touch(u32 kd, u32 kh, u32 ku)
 
 static void keys_home(u32 k)
 {
-    if (k & KEY_Y) { home_load(); if (g_home_st == 2) toast("Refreshing\xe2\x80\xa6", 0); }
+    if (k & KEY_Y) { home_load(); if (g_home_st == 2) toast("Actualisation…", 0); }
     if (!g_nsh) return;
     shelf_t *s = &g_sh[g_row];
     if ((k & KEY_DOWN) && g_row + 1 < g_nsh) g_row++;
@@ -1733,7 +1733,7 @@ static void keys(u32 kd, u32 kh)
     if (k & KEY_X) { ask_search(); return; }
     if (k & KEY_L) g_tab = (g_tab + TAB_N - 1) % TAB_N;
     if (k & KEY_R) g_tab = (g_tab + 1) % TAB_N;
-    if (k & KEY_START) { modal(M_EXIT, 0, "Leave ani3ds?"); return; }
+    if (k & KEY_START) { modal(M_EXIT, 0, "Quitter ani3ds ?"); return; }
     if ((k & KEY_B) && g_tab != TAB_HOME) { g_tab = TAB_HOME; return; }
     switch (g_tab) {
     case TAB_HOME: keys_home(k); break;

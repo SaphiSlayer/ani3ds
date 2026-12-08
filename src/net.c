@@ -145,7 +145,7 @@ static char *fetch(CURL *e, int image, const char *url, const char *referer, con
     char eb[CURL_ERROR_SIZE] = "";
     *status = 0;
     if (err && errlen) err[0] = 0;
-    if (!e) { if (err) snprintf(err, errlen, "curl init failed"); return NULL; }
+    if (!e) { if (err) snprintf(err, errlen, "échec de l’initialisation de curl"); return NULL; }
     prepare(e, !image);
     curl_easy_setopt(e, CURLOPT_URL, url);
     curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");

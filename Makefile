@@ -18,7 +18,7 @@ LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,--wrap=mbedtls_s
              -L$(DEVKITPRO)/portlibs/3ds/lib -L$(DEVKITPRO)/libctru/lib
 LIBS      := -L$(FFMPEG)/lib -lavformat -lavcodec -lswresample -lavutil -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lturbojpeg -lpng16 -lz -lcitro2d -lcitro3d -lctru -lm
 
-SRC       := src/main3ds.c src/tls_check.c src/gui.c src/gx.c src/img.c src/net.c src/js.c src/scrape.c src/subs.c src/overlay.c vp/vp.c vp/vp_net.c
+SRC       := src/main3ds.c src/tls_check.c src/gui.c src/gx.c src/img.c src/net.c src/js.c src/scrape.c src/subs.c src/overlay.c src/playui.c vp/vp.c vp/vp_net.c
 OBJ       := $(patsubst %.c,$(OUT)/%.o,$(notdir $(SRC)))
 vpath %.c src vp
 
@@ -36,7 +36,7 @@ $(OUT)/romfs/ca-bundle: $(CABUNDLE)
 	cp $< $@
 
 $(OUT)/ani3ds.smdh: 3ds/icon.png
-	$(TOOLS)/smdhtool --create "ani3ds" "ani-cli for the New 3DS" "ani3ds" $< $@
+	$(TOOLS)/smdhtool --create "ani3ds" "Anime sur New 3DS (VF)" "ani3ds" $< $@
 
 $(OUT)/ani3ds.bnr: 3ds/banner.png 3ds/silence.wav
 	$(BANNERTOOL) makebanner -i 3ds/banner.png -a 3ds/silence.wav -o $@

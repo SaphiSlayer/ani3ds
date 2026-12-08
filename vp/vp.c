@@ -50,6 +50,8 @@ static size_t heap_free(void)
 }
 
 static const vp_ui *g_ui;
+volatile u32 vp_inject_keys;
+volatile double vp_seek_abs = -1;
 void vp_set_ui(const vp_ui *ui) { g_ui = ui; }
 volatile int vp_quit_req;
 const char *vp_master_text;
@@ -1527,7 +1529,7 @@ static int ask_minute(int cur_min, int dur_min)
     SwkbdState kb;
     char buf[8] = "", hint[64];
     swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 3);
-    snprintf(hint, sizeof hint, "Go to minute (now %d, max %d)", cur_min, dur_min);
+    snprintf(hint, sizeof hint, "Aller \xc3\xa0 la minute (actuelle %d, max %d)", cur_min, dur_min);
     swkbdSetHintText(&kb, hint);
     swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
     if (swkbdInputText(&kb, buf, sizeof buf) != SWKBD_BUTTON_CONFIRM || !buf[0]) return -1;
@@ -1642,7 +1644,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     GSPGPU_FramebufferFormat old_fmt = gfxGetScreenFormat(GFX_TOP);
     bool old_3d = gfxIs3D();
     err[0] = 0;
-    if (!c) { snprintf(err, errlen, "out of memory"); return -1; }
+    if (!c) { snprintf(err, errlen, "mémoire insuffisante"); return -1; }
     LightLock_Init(&c->lock);
     c->vidx = c->aidx = -1;
     c->catchup_clock = NAN;
@@ -1650,6 +1652,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     c->scr_w = vp_wide ? 2 * TOP_W : TOP_W;
     vp_net_abort = 0;
     vp_quit_req = 0;
+    vp_inject_keys = 0;
+    vp_seek_abs = -1;
     snprintf(vp_referer, sizeof vp_referer, "%s", referer ? referer : "");
     memset(&vp_net_stats, 0, sizeof vp_net_stats);
 
@@ -1672,9 +1676,9 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         open_url = hls_choose(url);
         ifmt = av_find_input_format("hls");
     }
-    if (vp_net_should_abort()) { snprintf(err, errlen, "stream opening interrupted"); goto out; }
+    if (vp_net_should_abort()) { snprintf(err, errlen, "ouverture du flux interrompue"); goto out; }
     c->fmt = avformat_alloc_context();
-    if (!c->fmt) { snprintf(err, errlen, "out of memory"); goto out; }
+    if (!c->fmt) { snprintf(err, errlen, "mémoire insuffisante"); goto out; }
     c->fmt->interrupt_callback.callback = interrupt_cb;
     c->fmt->probesize = 2 * 1024 * 1024;
     c->fmt->max_analyze_duration = 3 * AV_TIME_BASE;
@@ -1687,18 +1691,18 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     av_dict_free(&opts);
     if (r < 0) {
         char e[128]; av_strerror(r, e, sizeof e);
-        snprintf(err, errlen, "cannot open stream (%s)", e);
+        snprintf(err, errlen, "impossible d’ouvrir le flux (%s)", e);
         c->fmt = NULL;
         goto out;
     }
     vp_log("opened input (%s) in %.1fs", c->fmt->iformat ? c->fmt->iformat->name : "?", (osGetTime() - t_open) / 1000.0);
     r = avformat_find_stream_info(c->fmt, NULL);
     vp_log("stream info done at %.1fs", (osGetTime() - t_open) / 1000.0);
-    if (r < 0 || vp_net_should_abort()) { snprintf(err, errlen, "cannot read stream info"); goto out; }
+    if (r < 0 || vp_net_should_abort()) { snprintf(err, errlen, "impossible de lire les infos du flux"); goto out; }
     vp_net_startup_end();
     c->vidx = av_find_best_stream(c->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     c->aidx = av_find_best_stream(c->fmt, AVMEDIA_TYPE_AUDIO, -1, c->vidx, NULL, 0);
-    if (c->vidx < 0 && c->aidx < 0) { snprintf(err, errlen, "no audio or video found"); goto out; }
+    if (c->vidx < 0 && c->aidx < 0) { snprintf(err, errlen, "ni audio ni vidéo trouvés"); goto out; }
     for (unsigned i = 0; i < c->fmt->nb_streams; i++)
         if ((int)i != c->vidx && (int)i != c->aidx) c->fmt->streams[i]->discard = AVDISCARD_ALL;
     c->start_time = c->fmt->start_time != AV_NOPTS_VALUE ? (double)c->fmt->start_time / AV_TIME_BASE : 0;
@@ -1709,14 +1713,14 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         AVStream *st = c->fmt->streams[c->vidx];
         c->vpar = avcodec_parameters_alloc();
         if (!c->vpar || avcodec_parameters_copy(c->vpar, st->codecpar) < 0) {
-            snprintf(err, errlen, "video parameters allocation failed"); goto out;
+            snprintf(err, errlen, "échec d’allocation des paramètres vidéo"); goto out;
         }
         c->vtb = av_q2d(st->time_base);
         double fps = av_q2d(av_guess_frame_rate(c->fmt, st, NULL));
         c->frame_interval = isfinite(fps) && fps > 0 ? 1.0 / fps : 1.0 / 24;
         vcodec = avcodec_get_name(c->vpar->codec_id);
         if (c->vpar->codec_id != AV_CODEC_ID_H264) {
-            snprintf(err, errlen, "video codec %s is not supported (only H.264)", vcodec);
+            snprintf(err, errlen, "codec vidéo %s non pris en charge (H.264 uniquement)", vcodec);
             goto out;
         }
         /* the New 3DS decoder's system module crashes on 1080p input, whatever the work buffer
@@ -1724,15 +1728,15 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
          * 3DS Wi-Fi could not keep up with those bitrates anyway. Cinema-wide 1920x818 does decode,
          * but at 52 ms a frame - too slow. Widescreen 720p (e.g. 1690x720) is allowed. */
         if (c->vpar->height > 720 || c->vpar->width > 1920) {
-            snprintf(err, errlen, "only available in %dx%d here - too big for the 3DS", c->vpar->width, c->vpar->height);
+            snprintf(err, errlen, "seulement dispo en %dx%d ici – trop grand pour la 3DS", c->vpar->width, c->vpar->height);
             goto out;
         }
-        if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { snprintf(err, errlen, "GPU init failed"); goto out; }
+        if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { snprintf(err, errlen, "échec de l’initialisation du GPU"); goto out; }
         c->gpu_ok = 1;
-        if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { snprintf(err, errlen, "2D init failed"); goto out; }
+        if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { snprintf(err, errlen, "échec de l’initialisation 2D"); goto out; }
         c->c2d_ok = 1;
         C2D_Prepare();
-        if (video_setup(c)) { snprintf(err, errlen, "hardware video decoder unavailable"); goto out; }
+        if (video_setup(c)) { snprintf(err, errlen, "décodeur vidéo matériel indisponible"); goto out; }
     }
     if (c->aidx >= 0) {
         AVStream *st = c->fmt->streams[c->aidx];
@@ -1751,7 +1755,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     if (c->aidx >= 0) {
         c->rate = c->actx->sample_rate > 0 ? c->actx->sample_rate : 44100;
         c->aframe = av_frame_alloc();
-        if (!c->aframe) { snprintf(err, errlen, "audio frame allocation failed"); goto out; }
+        if (!c->aframe) { snprintf(err, errlen, "échec d’allocation audio"); goto out; }
     }
     if (c->aidx >= 0) {
         Result nr = ndspInit();
@@ -1766,7 +1770,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             float mix[12] = { 1.0f, 1.0f };
             ndspChnSetMix(AUD_CH, mix);
             c->wbdata = linearAlloc(NBUF * BUF_FRAMES * 4);
-            if (!c->wbdata) { snprintf(err, errlen, "audio buffer allocation failed"); goto out; }
+            if (!c->wbdata) { snprintf(err, errlen, "échec d’allocation du tampon audio"); goto out; }
             for (int i = 0; i < NBUF; i++) {
                 memset(&c->wb[i], 0, sizeof c->wb[i]);
                 c->wb[i].data_pcm16 = c->wbdata + i * BUF_FRAMES * 2;
@@ -1775,7 +1779,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             ndspChnSetPaused(AUD_CH, true);
         }
     }
-    if (c->vidx < 0 && c->aidx < 0) { snprintf(err, errlen, "no playable audio or video"); goto out; }
+    if (c->vidx < 0 && c->aidx < 0) { snprintf(err, errlen, "aucun audio ni vidéo lisible"); goto out; }
     vp_log("streams: video %s%s, audio %s, duration %.0fs", vcodec, c->vidx >= 0 ? "" : "",
            c->aidx >= 0 ? avcodec_get_name(c->actx->codec_id) : "none", duration);
 
@@ -1795,15 +1799,15 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     gfxSetWide(c->scr_w > TOP_W);
     clear_top(c->scr_w);
     if (!c->gpu_ok) {
-        if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { snprintf(err, errlen, "GPU init failed"); goto out; }
+        if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { snprintf(err, errlen, "échec de l’initialisation du GPU"); goto out; }
         c->gpu_ok = 1;
-        if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { snprintf(err, errlen, "2D init failed"); goto out; }
+        if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { snprintf(err, errlen, "échec de l’initialisation 2D"); goto out; }
         c->c2d_ok = 1;
         C2D_Prepare();
     }
     /* (C2D_CreateScreenTarget is always 400 wide) */
     c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-    if (!c->target) { snprintf(err, errlen, "GPU render target allocation failed"); goto out; }
+    if (!c->target) { snprintf(err, errlen, "échec d’allocation de la cible GPU"); goto out; }
     C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
         GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
         GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
@@ -1825,7 +1829,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, n3ds ? 2 : 1, false);
         if (!taud) taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, -2, false);
     } else c->audio_parked = 1;
-    if (!treader || !tdec || (c->aidx >= 0 && !taud)) { snprintf(err, errlen, "cannot start threads"); goto stop; }
+    if (!treader || !tdec || (c->aidx >= 0 && !taud)) { snprintf(err, errlen, "impossible de démarrer les tâches"); goto stop; }
 
     int paused = 0, started = 0, lid_closed = 0;
     int sync_hold = 0;
@@ -1846,15 +1850,15 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     double kbps = 0;
     if (vp_start_at > 1 && (duration <= 0 || vp_start_at < duration - 2)) {   /* resume */
         vp_log("starting at %.0fs", vp_start_at);
-        if (do_seek(c, vp_start_at)) { snprintf(err, errlen, "resume seek failed"); goto stop; }
+        if (do_seek(c, vp_start_at)) { snprintf(err, errlen, "échec de la reprise à la position"); goto stop; }
         shown_pts = vp_start_at;
     }
     vp_start_at = 0;
     while (aptMainLoop()) {
         int failure = state_load(&c->fatal);
         if (failure) {
-            snprintf(err, errlen, "%s", failure == MVD_STALLED ? "hardware video decoder stayed busy" :
-                     "playback worker failed (memory or invalid decoder data)");
+            snprintf(err, errlen, "%s", failure == MVD_STALLED ? "le décodeur vidéo matériel reste occupé" :
+                     "échec de la lecture (mémoire ou données du décodeur invalides)");
             break;
         }
         u64 it0 = svcGetSystemTick();
@@ -1873,6 +1877,10 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             if (!paused) k = KEY_A;
         }
         if (g_ui && g_ui->tick && !lid_closed) g_ui->tick(k, shown_pts);
+        {   /* touch controls of the bottom screen */
+            u32 inj = __atomic_exchange_n(&vp_inject_keys, 0, __ATOMIC_ACQ_REL);
+            if (!lid_closed) k |= inj;
+        }
         if ((k & KEY_B) || vp_quit_req) break;
         if (k & KEY_A) {
             paused = !paused;
@@ -1913,11 +1921,15 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             else if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, paused || !started || sync_hold);
             last_status = 0;
         }
+        if (vp_seek_abs >= 0) {   /* picked on the bottom screen's progress bar */
+            if (duration > 0 && !lid_closed) { seek_tgt = vp_seek_abs; skip_sum = 0; skip_t = 0; }
+            vp_seek_abs = -1;
+        }
         if (seek_tgt > -1e8) {
             if (seek_tgt > duration - 1) seek_tgt = duration - 1;
             if (seek_tgt < 0) seek_tgt = 0;
             if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
-            if (do_seek(c, seek_tgt)) { snprintf(err, errlen, "seek failed or worker stalled"); break; }
+            if (do_seek(c, seek_tgt)) { snprintf(err, errlen, "échec du déplacement dans la vidéo"); break; }
             video_watch = (video_watchdog_t){0};
             startup_video_t = startup_t = underrun_t = 0;
             started = sync_hold = audio_tail = 0;
@@ -1967,7 +1979,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             else if (osGetTime() - stall_t > 1500) {
                 vp_log("sound stuck at %.1fs - restarting playback there", clock);
                 if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
-                if (do_seek(c, clock)) { snprintf(err, errlen, "audio recovery seek failed"); break; }
+                if (do_seek(c, clock)) { snprintf(err, errlen, "échec de la récupération audio"); break; }
                 video_watch = (video_watchdog_t){0};
                 startup_video_t = startup_t = underrun_t = 0;
                 started = sync_hold = audio_tail = 0;
@@ -2083,7 +2095,7 @@ video_progress:
                                     drawing && !sync_hold && !buffering && !at_end)) {
                 vp_log("video stalled: clock %.2f picture %.2f vq=%d ring=%d phase=%d frames=%d gpu busy=%u",
                        clock, shown_pts, queued, ring, state_load(&c->dphase), state_load(&c->frames_out), c->gpu_busy);
-                snprintf(err, errlen, "video stalled at %.1fs", shown_pts);
+                snprintf(err, errlen, "vidéo bloquée à %.1f s", shown_pts);
                 break;
             }
             if (!started && !paused && !lid_closed && !vready && (queued || state_load(&c->dphase) || startup_video_t)) {
@@ -2092,7 +2104,7 @@ video_progress:
                     startup_video_t = watch_now; startup_frames = decoded;
                 }
                 else if (watch_now - startup_video_t >= 20000) {
-                    snprintf(err, errlen, "video decoder failed to prebuffer"); break;
+                    snprintf(err, errlen, "le décodeur vidéo n’a pas pu précharger"); break;
                 }
             } else startup_video_t = 0;
         }
@@ -2100,7 +2112,7 @@ video_progress:
         if (!started && !paused && !lid_closed) {
             if (!startup_t) startup_t = osGetTime();
             else if (osGetTime() - startup_t >= 150000) {
-                snprintf(err, errlen, "playback prebuffer timed out"); break;
+                snprintf(err, errlen, "préchargement trop long"); break;
             }
         } else startup_t = 0;
 
@@ -2109,7 +2121,7 @@ video_progress:
         if (started && buffering && !paused && !lid_closed) {
             if (!underrun_t) underrun_t = osGetTime();
             else if (osGetTime() - underrun_t >= 150000) {
-                snprintf(err, errlen, "playback buffering timed out"); break;
+                snprintf(err, errlen, "mise en mémoire tampon trop longue"); break;
             }
         } else underrun_t = 0;
 
@@ -2121,9 +2133,9 @@ video_progress:
             int remaining_frames = c->r_count;
             LightLock_Unlock(&c->lock);
             if (!paused && !lid_closed && out_of_data && !remaining_frames) {
-                if (c->reader_err) { char e[96]; av_strerror(c->reader_err, e, sizeof e); snprintf(err, errlen, "stream error: %s", e); }
+                if (c->reader_err) { char e[96]; av_strerror(c->reader_err, e, sizeof e); snprintf(err, errlen, "erreur de flux : %s", e); }
                 else if (duration > 0 && shown_pts < duration - 20)   /* the stream broke off: reopen there */
-                    snprintf(err, errlen, "stream ended early at %d:%02d", (int)shown_pts / 60, (int)shown_pts % 60);
+                    snprintf(err, errlen, "flux interrompu à %d:%02d", (int)shown_pts / 60, (int)shown_pts % 60);
                 break;
             }
         }

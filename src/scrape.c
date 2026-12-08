@@ -116,17 +116,17 @@ static char *get_page_on(const char *url, const char *ref, const char *origin,
     char *body = worker ? net_get2_final_on(worker, url, ref, origin, &st, NULL, e, sizeof e,
                                             timeout_ms, NULL, 0) :
                           net_get2(url, ref, origin, &st, NULL, e, sizeof e);
-    if (!body) { set_err(err, errlen, "connection error: %s", e); return NULL; }
+    if (!body) { set_err(err, errlen, "erreur de connexion : %s", e); return NULL; }
     if (strstr(body, "<title>Just a moment")) {
         free(body);
-        set_err(err, errlen, "blocked by Cloudflare%s", "");
+        set_err(err, errlen, "bloqué par Cloudflare%s", "");
         return NULL;
     }
     if (st < 200 || st >= 300) {
         char s[16];
         snprintf(s, sizeof s, "%ld", st);
         free(body);
-        set_err(err, errlen, "HTTP %s from site", s);
+        set_err(err, errlen, "HTTP %s renvoyé par le site", s);
         return NULL;
     }
     return body;
@@ -138,7 +138,7 @@ static jdoc *get_data_on(const char *url, char *err, size_t errlen, CURL *worker
     if (!page) return NULL;
     jdoc *d = js_page(page);
     free(page);
-    if (!d || !js_roots(d)) { js_free(d); set_err(err, errlen, "site changed (no page data)%s", ""); return NULL; }
+    if (!d || !js_roots(d)) { js_free(d); set_err(err, errlen, "le site a changé (pas de données)%s", ""); return NULL; }
     return d;
 }
 
@@ -310,7 +310,7 @@ int ani_search_page(const char *query, const char *cursor, anime_t **out, char *
         if (nc && strlen(nc) < ncap) snprintf(next, ncap, "%s", nc);
     }
     js_free(d);
-    if (!n) { set_err(err, errlen, "no results%s", ""); return 0; }
+    if (!n) { set_err(err, errlen, "aucun résultat%s", ""); return 0; }
     return n;
 }
 
@@ -339,7 +339,7 @@ int ani_home(home_t *h, char *err, size_t errlen)
         any += h->n[i];
     }
     js_free(d);
-    if (!any) { set_err(err, errlen, "site changed (no home sections)%s", ""); return -1; }
+    if (!any) { set_err(err, errlen, "le site a changé (pas de rubriques)%s", ""); return -1; }
     return 0;
 }
 
@@ -389,7 +389,7 @@ int ani_show_on(CURL *worker, const char *id, anime_t *info, episode_t **out, ch
         pool += (L < EP_DESC_MAX ? L : EP_DESC_MAX) + 16;
     }
     episode_t *v = malloc((cap + 1) * sizeof *v + pool + 1);
-    if (!v) { js_free(d); set_err(err, errlen, "out of memory%s", ""); return -1; }
+    if (!v) { js_free(d); set_err(err, errlen, "mémoire insuffisante%s", ""); return -1; }
     char *pp = (char *)(v + cap + 1);
     for (const jslot *s = js_first(eps); s; s = js_next(s)) {
         const jval *e = js_val(s);
@@ -416,7 +416,7 @@ int ani_show_on(CURL *worker, const char *id, anime_t *info, episode_t **out, ch
     for (int i = 0; i < n; i++)
         if (!w || atof(v[w - 1].num) != atof(v[i].num)) v[w++] = v[i];
     n = w;
-    if (!n) { free(v); set_err(err, errlen, "no episodes found%s", ""); return 0; }
+    if (!n) { free(v); set_err(err, errlen, "aucun épisode trouvé%s", ""); return 0; }
     *out = v;
     return n;
 }
@@ -548,7 +548,7 @@ static int ani_sources_on(const char *id, const char *ep, const char *mode, sour
     int passes = dub ? 1 : 3;
     int cap = 32, n = 0;
     source_t *v = calloc(cap, sizeof *v);
-    if (!v) { js_free(d); set_err(err, errlen, "out of memory", ""); return -1; }
+    if (!v) { js_free(d); set_err(err, errlen, "mémoire insuffisante", ""); return -1; }
     for (int p = 0; p < passes; p++) {
         const char *want = dub ? dub_order[p].track : sub_order[p].track;
         int ws = dub ? dub_order[p].subs : sub_order[p].subs;
@@ -560,7 +560,7 @@ static int ani_sources_on(const char *id, const char *ep, const char *mode, sour
                 if (add_provider(name, js_val(pv), ws, &v, &n, &cap) < 0) {
                     js_free(d);
                     ani_sources_free(v, n);
-                    set_err(err, errlen, "out of memory", "");
+                    set_err(err, errlen, "mémoire insuffisante", "");
                     return -1;
                 }
         }
@@ -568,8 +568,8 @@ static int ani_sources_on(const char *id, const char *ep, const char *mode, sour
     js_free(d);
     if (!n) {
         free(v);
-        if (!tracks) set_err(err, errlen, "miruro has no video for this episode%s", "");
-        else set_err(err, errlen, "no %s source for this episode", mode);
+        if (!tracks) set_err(err, errlen, "miruro n’a pas de vidéo pour cet épisode%s", "");
+        else set_err(err, errlen, "aucune source %s pour cet épisode", mode);
         return -1;
     }
     *out = v;
@@ -654,8 +654,8 @@ int ani_episode_subtitle(CURL *worker, const char *id, const char *ep, const cha
     int count = ani_sources_on(id, ep, "sub", &sources, err, sizeof err, worker, 8000L);
     if (count < 1) {
         net_log("subtitle check ep=%s: %s", ep, err);
-        if (!strcmp(err, "HTTP 429 from site")) return -3;
-        return strstr(err, "no sub source") ? 0 : -1;
+        if (!strcmp(err, "HTTP 429 renvoyé par le site")) return -3;
+        return strstr(err, "aucune source sub") ? 0 : -1;
     }
     ani_select_subtitles(sources, count, language);
     int available = 0;
@@ -769,7 +769,7 @@ static int source_group(const source_t *s)
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
 {
     CURL *client = curl_easy_init();
-    if (!client) { snprintf(err, errlen, "cannot start network request"); return -1; }
+    if (!client) { snprintf(err, errlen, "impossible de lancer la requête réseau"); return -1; }
     int probes = 0, chosen = -1;
     for (int group = 0; group < 4; group++) {
         int best = -1;
@@ -807,7 +807,7 @@ int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
         }
         if (best >= 0) { chosen = best; goto done; }
     }
-    snprintf(err, errlen, "no reachable stream up to %dp from %d listed sources", maxq, n);
+    snprintf(err, errlen, "aucun flux joignable jusqu’à %dp parmi %d sources", maxq, n);
 done:
     curl_easy_cleanup(client);
     return chosen;

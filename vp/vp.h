@@ -40,6 +40,10 @@ typedef struct {
     const u8 *(*sub_mask)(double pts, int *rows, int *changed);
 } vp_ui;
 extern volatile int vp_quit_req;            /* set from tick to stop playback */
+/* set from tick (touch controls): keys to act on as if pressed in this loop iteration
+ * (KEY_A pause, KEY_LEFT / KEY_RIGHT 10 s, KEY_START go to a minute), and a position to jump to */
+extern volatile u32 vp_inject_keys;
+extern volatile double vp_seek_abs;         /* < 0: none */
 void vp_net_pool_begin(void);
 void vp_net_pool_end(void);
 extern const char *vp_master_text;
